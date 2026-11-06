@@ -25,36 +25,139 @@ pub fn get_language_for_file(file_path: &str) -> Result<tree_sitter::Language> {
     get_language(ext)
 }
 
-fn is_outline_node(kind: &str) -> bool {
-    matches!(
-        kind,
+fn is_outline_node(node: Node<'_>) -> bool {
+    let kind = node.kind();
+    match kind {
         "function_item"
-            | "impl_item"
-            | "struct_item"
-            | "enum_item"
-            | "trait_item"
-            | "function_declaration"
-            | "method_declaration"
-            | "class_declaration"
-            | "interface_declaration"
-            | "function_definition"
-            | "class_definition"
-            | "method_definition"
-            | "method"
-            | "class"
-            | "function"
-    )
+        | "impl_item"
+        | "struct_item"
+        | "enum_item"
+        | "trait_item"
+        | "const_item"
+        | "static_item"
+        | "type_item"
+        | "method_declaration"
+        | "interface_declaration"
+        | "function_definition"
+        | "class_definition"
+        | "method_definition"
+        | "method"
+        | "class"
+        | "function"
+        | "type_alias_declaration"
+        | "enum_declaration"
+        | "decorated_definition" => true,
+
+        // For function_declaration and class_declaration:
+        // if parent is export_statement, let export_statement handle it
+        // so the export keyword is included in symbol reading and replacement.
+        "function_declaration" | "class_declaration" => {
+            if let Some(parent) = node.parent() {
+                parent.kind() != "export_statement"
+            } else {
+                true
+            }
+        }
+
+        // Top-level or block-level variable declarations (const, let, var)
+        "lexical_declaration" | "variable_declaration" => {
+            if let Some(parent) = node.parent() {
+                parent.kind() != "export_statement"
+            } else {
+                true
+            }
+        }
+
+        // Export statements containing a declaration
+        "export_statement" => {
+            for i in 0..node.child_count() {
+                if let Some(child) = node.child(i) {
+                    if matches!(
+                        child.kind(),
+                        "declaration"
+                            | "lexical_declaration"
+                            | "variable_declaration"
+                            | "function_declaration"
+                            | "class_declaration"
+                            | "type_alias_declaration"
+                            | "interface_declaration"
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        _ => false,
+    }
 }
 
 fn extract_name<'a>(node: Node<'a>, source_code: &'a [u8]) -> Option<String> {
+    // 1. Direct identifier check among immediate children
     for i in 0..node.child_count() {
-        let child = node.child(i)?;
-        if child.kind() == "identifier" || child.kind() == "type_identifier" || child.kind() == "name" {
-            if let Ok(name) = child.utf8_text(source_code) {
-                return Some(name.to_string());
+        if let Some(child) = node.child(i) {
+            let k = child.kind();
+            if k == "identifier"
+                || k == "type_identifier"
+                || k == "field_identifier"
+                || k == "property_identifier"
+                || k == "name"
+            {
+                if let Ok(name) = child.utf8_text(source_code) {
+                    return Some(name.to_string());
+                }
             }
         }
     }
+
+    // 2. Special node kinds where name is nested
+    match node.kind() {
+        "export_statement" => {
+            for i in 0..node.child_count() {
+                if let Some(child) = node.child(i) {
+                    if let Some(name) = extract_name(child, source_code) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+        "lexical_declaration" | "variable_declaration" => {
+            for i in 0..node.child_count() {
+                if let Some(child) = node.child(i) {
+                    if child.kind() == "variable_declarator" {
+                        if let Some(name) = extract_name(child, source_code) {
+                            return Some(name);
+                        }
+                    }
+                }
+            }
+        }
+        "variable_declarator" => {
+            for i in 0..node.child_count() {
+                if let Some(child) = node.child(i) {
+                    if child.kind() == "identifier" {
+                        if let Ok(name) = child.utf8_text(source_code) {
+                            return Some(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        "decorated_definition" => {
+            for i in 0..node.child_count() {
+                if let Some(child) = node.child(i) {
+                    if child.kind() == "function_definition" || child.kind() == "class_definition" {
+                        if let Some(name) = extract_name(child, source_code) {
+                            return Some(name);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
     None
 }
 
@@ -65,20 +168,32 @@ fn find_symbol_node<'a>(
 ) -> Option<Node<'a>> {
     let mut nodes_to_visit = vec![node];
 
+    // Strip common JS/TS/Rust declaration keywords if model passed them in symbol_path
+    let clean_symbol_path = symbol_path
+        .trim_start_matches("export ")
+        .trim_start_matches("default ")
+        .trim_start_matches("const ")
+        .trim_start_matches("let ")
+        .trim_start_matches("var ")
+        .trim_start_matches("function ")
+        .trim_start_matches("pub ")
+        .trim_start_matches("fn ")
+        .trim();
+
     // Extract tail name if path contains ::, #, or . (e.g. CloudBridge::new or Session#handle_init)
-    let tail_name = symbol_path
+    let tail_name = clean_symbol_path
         .split("::")
         .last()
         .and_then(|s| s.split('#').next_back())
         .and_then(|s| s.split('.').next_back())
-        .unwrap_or(symbol_path);
+        .unwrap_or(clean_symbol_path);
 
     let mut fallback_node = None;
 
     while let Some(current) = nodes_to_visit.pop() {
-        if is_outline_node(current.kind()) {
+        if is_outline_node(current) {
             if let Some(name) = extract_name(current, source_code) {
-                if name == symbol_path {
+                if name == symbol_path || name == clean_symbol_path {
                     return Some(current);
                 }
                 if name == tail_name && fallback_node.is_none() {
@@ -179,7 +294,7 @@ pub fn get_outline(file_path: &str) -> Result<Value> {
     let mut nodes_to_visit = vec![tree.root_node()];
 
     while let Some(node) = nodes_to_visit.pop() {
-        if is_outline_node(node.kind()) {
+        if is_outline_node(node) {
             let name = extract_name(node, &source_code).unwrap_or_else(|| "<anonymous>".to_string());
             let start_pos = node.start_position();
             let end_pos = node.end_position();
@@ -646,6 +761,71 @@ def main():
         let final_code = std::fs::read_to_string(&file_path).unwrap();
         assert!(!final_code.contains("import os"));
         assert!(final_code.contains("import sys"));
+
+        std::fs::remove_file(file_path).unwrap();
+    }
+
+    #[test]
+    fn test_javascript_arrow_functions_and_constants() {
+        let temp_dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let temp_dir = temp_dir.path();
+        let file_path = temp_dir.join("test_js.js");
+        let initial_code = r#"export const encode = (phrase, key) => {
+  throw new Error('Remove encode statement');
+};
+
+export const decode = (phrase, key) => {
+  throw new Error('Remove decode statement');
+};
+
+const LOCALES = {
+  US: 'en-US'
+};
+"#;
+        std::fs::write(&file_path, initial_code).unwrap();
+        let path_str = file_path.to_str().unwrap();
+
+        // 1. Outline symbols
+        let outline = get_outline(path_str).unwrap();
+        let symbols = outline["symbols"].as_array().unwrap();
+        let names: Vec<&str> = symbols.iter().map(|s| s["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"encode"), "Expected encode in outline: {:?}", names);
+        assert!(names.contains(&"decode"), "Expected decode in outline: {:?}", names);
+        assert!(names.contains(&"LOCALES"), "Expected LOCALES in outline: {:?}", names);
+
+        // 2. Read symbol
+        let encode_sym = read_symbol(path_str, "encode").unwrap();
+        assert!(encode_sym["code"].as_str().unwrap().contains("export const encode"));
+
+        let locales_sym = read_symbol(path_str, "LOCALES").unwrap();
+        assert!(locales_sym["code"].as_str().unwrap().contains("const LOCALES"));
+
+        // 3. Read symbol with prefix
+        let encode_with_prefix = read_symbol(path_str, "export const encode").unwrap();
+        assert!(encode_with_prefix["code"].as_str().unwrap().contains("export const encode"));
+
+        // 4. Replace symbol
+        let new_encode = r#"export const encode = (phrase, key) => {
+  return phrase;
+};"#;
+        let replace_res = replace_symbol(path_str, "encode", new_encode);
+        assert!(replace_res.is_ok(), "Failed to replace encode: {:?}", replace_res);
+
+        let updated_code = std::fs::read_to_string(&file_path).unwrap();
+        assert!(updated_code.contains("return phrase;"));
+        assert!(!updated_code.contains("Remove encode statement"));
+        assert!(updated_code.contains("Remove decode statement"));
+
+        // 5. Replace non-exported constant
+        let new_locales = r#"const LOCALES = {
+  US: 'en-US',
+  NL: 'nl-NL'
+};"#;
+        let replace_locales_res = replace_symbol(path_str, "LOCALES", new_locales);
+        assert!(replace_locales_res.is_ok());
+
+        let final_code = std::fs::read_to_string(&file_path).unwrap();
+        assert!(final_code.contains("NL: 'nl-NL'"));
 
         std::fs::remove_file(file_path).unwrap();
     }
