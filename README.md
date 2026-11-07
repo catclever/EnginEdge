@@ -30,8 +30,8 @@ EnginEdge serves as a high-precision execution harness that dramatically enhance
 
 #### 🧭 Engineering Model Selection Guide (选型建议)
 
-- **日常编码 / 中轻度重构 / 前端全栈 (JS/TS)**：**首选 Tencent Hunyuan Hy4**（速度快 2.6 倍，单题均耗 ~80s，JavaScript 通过率达 83.7%，高吞吐且免费额度充裕）。
-- **底层并发系统 / 复杂生命周期 / 强类型硬核攻坚 (Rust/Go)**：**切回 DeepSeek-V4.1-Flash**（Go 100%、Rust 96.7%，单步推导深度扎实，有效规避多轮试错打满步数上限）。
+- **前端全栈与 Web 生态 (JS/TS)**：**首选 Tencent Hunyuan Hy4**（JavaScript 通过率 83.7% vs 79.6%，对 Jest 测试框架与现代前端动态语言特性适应度更高）。
+- **底层并发系统 / 复杂生命周期 / 强类型硬核攻坚 (Rust/Go)**：**首选 DeepSeek-V4.1-Flash**（Go 100%、Rust 96.7%，单步逻辑推导扎实，有效规避复杂状态机与依赖环多轮试错打满步数）。
 
 ---
 

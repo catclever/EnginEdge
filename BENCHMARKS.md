@@ -15,19 +15,17 @@ This document tracks official benchmarks, comparative evaluations, and performan
 
 ### 🧭 Engineering Decision Matrix: Model Selection Guide (工程实践决策与选型建议)
 
-Based on empirical data from the 225-task polyglot evaluation, we synthesize the practical selection criteria between **Tencent Hunyuan Hy4** and **DeepSeek-V4.1-Flash**:
+Based on empirical data from the 225-task polyglot evaluation, we synthesize the practical selection criteria between **Tencent Hunyuan Hy4** and **DeepSeek-V4.1-Flash** across language domains and architectural requirements:
 
 | Workload & Scenario (应用场景) | Recommended Model (推荐选型) | Rationale & Empirical Findings (实证依据与选型理由) |
 | :--- | :---: | :--- |
-| **Daily Coding, Rapid Prototyping & Medium Refactoring**<br>*(日常编码、中轻度重构、敏捷迭代)* | **Tencent Hunyuan Hy4** ⚡ | **2.6× faster throughput** (~80.7s vs 215s avg per task). Highly responsive for rapid iterative dev loops and toolchain roundtrips with generous free quotas. |
-| **Frontend & Full-Stack (JS/TS, Node.js, Web Ecosystem)**<br>*(前端、全栈 JS/TS 与现代 Web 开发)* | **Tencent Hunyuan Hy4** 🌟 | **Higher JavaScript Pass Rate (83.67% vs 79.59%)**. Shows superior fluency in dynamic scoping, Jest fixtures, arrow functions, and ECMAScript idioms. |
-| **High-Throughput Automated Agent Sweeps**<br>*(高并发后台 Agent 执行、批量代码维护)* | **Tencent Hunyuan Hy4** 🚀 | Drastically shorter wall-clock time (~5.04h vs ~13.4h for 225 tasks) minimizes agent idle time and infrastructure operational costs. |
-| **Low-Level Concurrency & Systems Programming (Rust, Go)**<br>*(底层高并发系统、强类型硬核攻坚)* | **DeepSeek-V4.1-Flash** 🦀 | **100% on Go, 96.67% on Rust**. Outstanding single-step logical depth. Effectively reasons through complex Borrow Checker lifetimes, `unsafe` pointers, and goroutine synchronization without cyclic retry loops. |
-| **Deep Cyclic Dependency Graphs & State Machines**<br>*(复杂有向图状态机、深层拓扑依赖)* | **DeepSeek-V4.1-Flash** 🧠 | **Near-zero turn limit dropouts** (DeepSeek had 0 turn-limit timeouts vs Hy4's 11). DeepSeek takes longer per step to carefully deduce global invariants, preventing local-optimum thrashing. |
+| **Frontend & Full-Stack (JS/TS, Node.js, Web Ecosystem)**<br>*(前端、全栈 JS/TS 与现代 Web 开发)* | **Tencent Hunyuan Hy4** 🌟 | **Higher JavaScript Pass Rate (83.67% vs 79.59%)**. Shows superior fluency in dynamic scoping, Jest test suites, arrow functions, and ECMAScript idioms. |
+| **Low-Level Concurrency & Systems Programming (Rust, Go)**<br>*(底层高并发系统、强类型硬核攻坚)* | **DeepSeek-V4.1-Flash** 🦀 | **100% on Go, 96.67% on Rust**. Outstanding single-step logical depth. Effectively reasons through complex Borrow Checker lifetimes, `unsafe` raw pointers, and goroutine synchronization without cyclic retry loops. |
+| **Deep Cyclic Dependency Graphs & State Machines**<br>*(复杂有向图状态机、深层拓扑依赖)* | **DeepSeek-V4.1-Flash** 🧠 | **Zero turn-limit timeouts** (DeepSeek had 0 turn-limit timeouts vs Hy4's 11). DeepSeek takes more deliberation per step to deduce global invariants, preventing local-optimum thrashing. |
 
 > 💡 **Rule of Thumb (实践心法)**:
-> - **默认首选 Hy4**：敏捷、高频、前端全栈与日常研发主力，交互流畅度与性价比极佳；
-> - **遇到死锁/超步数时切回 DeepSeek**：当底层强类型系统或深层算法陷入反复试错、即将打满安全步数上限时，无缝切换至 DeepSeek 借助其强悍的单步推导深度完成精准破局。
+> - **前端与 Web 全栈优先 Hy4**：在 JavaScript/TypeScript 领域解题与重构表现出色，对动态语言与现代前端测试框架适应度更高；
+> - **底层系统与复杂状态机优先 DeepSeek**：面对 Rust 生命周期、Go 并发锁或多级有向依赖图时，DeepSeek 单步推导深度更深，极少陷入多轮反复试错打满步数。
 
 ---
 
