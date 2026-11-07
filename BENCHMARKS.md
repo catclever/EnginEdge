@@ -13,6 +13,22 @@ This document tracks official benchmarks, comparative evaluations, and performan
 
 > 📌 *\*Note on Hy4: Raw pass count is 204/225 (90.67%). This includes 3 tasks impacted by upstream API 429 rate limits and channel drops. Net algorithmic pass rate is **92.00% (207/225)**.*
 
+### 🧭 Engineering Decision Matrix: Model Selection Guide (工程实践决策与选型建议)
+
+Based on empirical data from the 225-task polyglot evaluation, we synthesize the practical selection criteria between **Tencent Hunyuan Hy4** and **DeepSeek-V4.1-Flash**:
+
+| Workload & Scenario (应用场景) | Recommended Model (推荐选型) | Rationale & Empirical Findings (实证依据与选型理由) |
+| :--- | :---: | :--- |
+| **Daily Coding, Rapid Prototyping & Medium Refactoring**<br>*(日常编码、中轻度重构、敏捷迭代)* | **Tencent Hunyuan Hy4** ⚡ | **2.6× faster throughput** (~80.7s vs 215s avg per task). Highly responsive for rapid iterative dev loops and toolchain roundtrips with generous free quotas. |
+| **Frontend & Full-Stack (JS/TS, Node.js, Web Ecosystem)**<br>*(前端、全栈 JS/TS 与现代 Web 开发)* | **Tencent Hunyuan Hy4** 🌟 | **Higher JavaScript Pass Rate (83.67% vs 79.59%)**. Shows superior fluency in dynamic scoping, Jest fixtures, arrow functions, and ECMAScript idioms. |
+| **High-Throughput Automated Agent Sweeps**<br>*(高并发后台 Agent 执行、批量代码维护)* | **Tencent Hunyuan Hy4** 🚀 | Drastically shorter wall-clock time (~5.04h vs ~13.4h for 225 tasks) minimizes agent idle time and infrastructure operational costs. |
+| **Low-Level Concurrency & Systems Programming (Rust, Go)**<br>*(底层高并发系统、强类型硬核攻坚)* | **DeepSeek-V4.1-Flash** 🦀 | **100% on Go, 96.67% on Rust**. Outstanding single-step logical depth. Effectively reasons through complex Borrow Checker lifetimes, `unsafe` pointers, and goroutine synchronization without cyclic retry loops. |
+| **Deep Cyclic Dependency Graphs & State Machines**<br>*(复杂有向图状态机、深层拓扑依赖)* | **DeepSeek-V4.1-Flash** 🧠 | **Near-zero turn limit dropouts** (DeepSeek had 0 turn-limit timeouts vs Hy4's 11). DeepSeek takes longer per step to carefully deduce global invariants, preventing local-optimum thrashing. |
+
+> 💡 **Rule of Thumb (实践心法)**:
+> - **默认首选 Hy4**：敏捷、高频、前端全栈与日常研发主力，交互流畅度与性价比极佳；
+> - **遇到死锁/超步数时切回 DeepSeek**：当底层强类型系统或深层算法陷入反复试错、即将打满安全步数上限时，无缝切换至 DeepSeek 借助其强悍的单步推导深度完成精准破局。
+
 ---
 
 ## 🔬 Benchmark 01: DeepSeek-V4.1-Flash Full 225-Task Evaluation
@@ -152,6 +168,8 @@ EnginEdge + Hy4 (Net Algo) [█████████████████�
    Hy4 achieved **83.67%** in JavaScript (41/49), beating DeepSeek-Flash's 79.59% (39/49). Hy4 demonstrated cleaner navigation around Jest test structures and prototype-based object manipulation.
 3. **High AST Symbol Engine Synergy**:
    Hy4 issued **306 AST symbol replacement tool calls** (`replace_symbol`), successfully modifying functions, classes, and structs at syntax-tree granularity without inducing whitespace regressions or line-number drifting.
+4. **Distinct Failure Patterns & Tactical Escalation**:
+   DeepSeek deliberates longer per step with zero turn-limit timeouts, while Hy4 iterates rapidly with shorter bursts but may exhaust its 50-turn safety ceiling on complex cyclical graph dependencies (11 turn-limit tasks). In production agent orchestration, when a task in Hy4 shows signs of cycling without progress, escalating to DeepSeek provides the necessary multi-step deduction depth.
 
 ---
 

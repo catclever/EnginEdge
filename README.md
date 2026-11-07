@@ -28,6 +28,11 @@ EnginEdge serves as a high-precision execution harness that dramatically enhance
 > *\*Note on Hy4: Raw score reflects 204/225 passes; includes 3 tasks impacted by upstream API rate limits (HTTP 429) and transient connection drops (net algorithmic pass rate: 207/225 = 92.00%).*
 > For complete per-language scorecards (C++, Go, Python, Rust, Java, JavaScript), runtime telemetry, AST tool utilization, and transparent failure analyses, see [**BENCHMARKS.md**](BENCHMARKS.md).
 
+#### 🧭 Engineering Model Selection Guide (选型建议)
+
+- **日常编码 / 中轻度重构 / 前端全栈 (JS/TS)**：**首选 Tencent Hunyuan Hy4**（速度快 2.6 倍，单题均耗 ~80s，JavaScript 通过率达 83.7%，高吞吐且免费额度充裕）。
+- **底层并发系统 / 复杂生命周期 / 强类型硬核攻坚 (Rust/Go)**：**切回 DeepSeek-V4.1-Flash**（Go 100%、Rust 96.7%，单步推导深度扎实，有效规避多轮试错打满步数上限）。
+
 ---
 
 ## 🚀 Quick Start
