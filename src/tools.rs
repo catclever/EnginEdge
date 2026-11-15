@@ -694,6 +694,10 @@ pub fn run_verification_tool_def() -> Tool {
                 "command": {
                     "type": "string",
                     "description": "Verification command or safe '&&' chain evaluated by security policy engine"
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "description": "Optional per-command timeout in seconds (default: 120, max: 300)"
                 }
             },
             "required": ["command"]
@@ -702,6 +706,13 @@ pub fn run_verification_tool_def() -> Tool {
 }
 
 pub fn execute_run_verification(args: Option<Value>) -> Result<CallToolResult, JsonRpcError> {
+    execute_run_verification_with_weight(args, None)
+}
+
+fn execute_run_verification_with_weight(
+    args: Option<Value>,
+    max_weight_override: Option<u32>,
+) -> Result<CallToolResult, JsonRpcError> {
     let args_obj = args.ok_or_else(|| JsonRpcError {
         code: -32602,
         message: "Missing arguments".to_string(),
@@ -717,7 +728,23 @@ pub fn execute_run_verification(args: Option<Value>) -> Result<CallToolResult, J
             data: None,
         })?;
 
-    let (assigned_weight, sub_commands) = match crate::policy::evaluate_command(cmd_str) {
+    let timeout_secs = args_obj.get("timeout_secs")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            std::env::var("ENGINEDGE_VERIFY_TIMEOUT_SECS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .unwrap_or(120)
+        .clamp(1, 300);
+    let sub_timeout = std::time::Duration::from_secs(timeout_secs);
+
+    let policy_res = match max_weight_override {
+        Some(w) => crate::policy::evaluate_command_with_weight(cmd_str, w),
+        None => crate::policy::evaluate_command(cmd_str),
+    };
+
+    let (assigned_weight, sub_commands) = match policy_res {
         crate::policy::PolicyCheckResult::Allowed { weight, sub_commands } => (weight, sub_commands),
         crate::policy::PolicyCheckResult::Denied { weight, reason } => {
             return Err(JsonRpcError {
@@ -726,7 +753,7 @@ pub fn execute_run_verification(args: Option<Value>) -> Result<CallToolResult, J
                 data: Some(json!({
                     "command_weight": weight,
                     "current_mode": crate::policy::get_current_mode().as_str(),
-                    "max_allowed_weight": crate::policy::get_max_weight(),
+                    "max_allowed_weight": max_weight_override.unwrap_or_else(crate::policy::get_max_weight),
                 })),
             });
         }
@@ -738,29 +765,30 @@ pub fn execute_run_verification(args: Option<Value>) -> Result<CallToolResult, J
     let mut last_exit_code = 0;
 
     for sub_cmd in &sub_commands {
-        let tokens: Vec<&str> = sub_cmd.split_whitespace().collect();
+        let tokens = crate::policy::tokenize_subcommand(sub_cmd).map_err(|e| JsonRpcError {
+            code: -32602,
+            message: format!("Invalid verification sub-command '{}': {}", sub_cmd, e),
+            data: None,
+        })?;
         if tokens.is_empty() {
             continue;
         }
 
-        let program = tokens[0];
-        let mut cmd_args: Vec<&str> = tokens[1..].to_vec();
-        if program == "go" && tokens.get(1) == Some(&"test") && !tokens.iter().any(|t| t.starts_with("-timeout")) {
-            cmd_args.insert(1, "-timeout=30s");
+        let program = tokens[0].as_str();
+        let mut cmd_args: Vec<String> = tokens[1..].to_vec();
+        if program == "go"
+            && tokens.get(1).map(|s| s.as_str()) == Some("test")
+            && !tokens.iter().any(|t| t.starts_with("-timeout"))
+        {
+            cmd_args.insert(1, "-timeout=30s".to_string());
         }
 
-        let output = std::process::Command::new(program)
-            .args(&cmd_args)
-            .output()
-            .map_err(|e| JsonRpcError {
+        let (exit_code, succeeded, stdout_str, stderr_str) =
+            run_subcommand_bounded(program, &cmd_args, sub_timeout).map_err(|e| JsonRpcError {
                 code: -32603,
                 message: format!("Failed to execute sub-command '{}': {}", sub_cmd, e),
                 data: None,
             })?;
-
-        let exit_code = output.status.code().unwrap_or(-1);
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
-        let stderr_str = String::from_utf8_lossy(&output.stderr);
 
         if !all_stdout.is_empty() && !stdout_str.is_empty() {
             all_stdout.push('\n');
@@ -773,7 +801,7 @@ pub fn execute_run_verification(args: Option<Value>) -> Result<CallToolResult, J
         all_stderr.push_str(&stderr_str);
 
         last_exit_code = exit_code;
-        if !output.status.success() {
+        if !succeeded {
             overall_success = false;
             break; // Stop sequential chain on first failure
         }
@@ -794,6 +822,86 @@ pub fn execute_run_verification(args: Option<Value>) -> Result<CallToolResult, J
         }],
         is_error: if overall_success { None } else { Some(true) },
     })
+}
+
+/// Spawns a sub-command directly via `execvp` (no shell) with closed `stdin`,
+/// concurrent stdout/stderr reader threads, and a strict wall-clock timeout.
+fn run_subcommand_bounded(
+    program: &str,
+    args: &[String],
+    timeout: std::time::Duration,
+) -> Result<(i32, bool, String, String), String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(e.to_string());
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    let stdout_str = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let mut stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    if timed_out {
+        stderr_str.push_str(&format!(
+            "\n[EnginEdge] Sub-command timed out and was terminated after {}s.",
+            timeout.as_secs()
+        ));
+        return Ok((-1, false, stdout_str, stderr_str));
+    }
+
+    let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
+    let succeeded = status.map(|s| s.success()).unwrap_or(false);
+    Ok((exit_code, succeeded, stdout_str, stderr_str))
 }
 
 // --- Diagnostic Tools ---
@@ -1660,5 +1768,43 @@ mod tests {
         assert!(names_comb.contains(&"ping"));
         assert!(names_comb.contains(&"echo"));
         assert!(!names_comb.contains(&"survey_architecture"));
+    }
+
+    #[test]
+    fn test_run_verification_quoted_args_and_eval_python() {
+        let cmd = json!({
+            "command": r#"python3 -c "import sys; print('hello world')""#
+        });
+
+        // Dev mode (weight 40) denies python3 -c (weight 60)
+        let dev_res = execute_run_verification_with_weight(Some(cmd.clone()), Some(40));
+        assert!(dev_res.is_err());
+
+        // Eval mode (weight 75) executes python3 -c cleanly with quoted spaces & semicolons
+        let eval_res = execute_run_verification_with_weight(Some(cmd), Some(75)).unwrap();
+        assert_eq!(eval_res.is_error, None);
+        let Content::Text { text } = &eval_res.content[0];
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["success"], true);
+        assert_eq!(parsed["exit_code"], 0);
+        assert!(parsed["stdout"].as_str().unwrap().contains("hello world"));
+
+        // Bounded timeout terminates runaway process cleanly
+        let timeout_res = execute_run_verification_with_weight(
+            Some(json!({
+                "command": "python3 -c \"import time; time.sleep(5)\"",
+                "timeout_secs": 1
+            })),
+            Some(75),
+        )
+        .unwrap();
+        assert_eq!(timeout_res.is_error, Some(true));
+        let Content::Text { text } = &timeout_res.content[0];
+        let parsed_timeout: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed_timeout["success"], false);
+        assert!(parsed_timeout["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("timed out and was terminated"));
     }
 }

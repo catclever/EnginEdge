@@ -104,17 +104,7 @@ pub fn evaluate_command_with_weight(raw_cmd: &str, max_allowed: u32) -> PolicyCh
         };
     }
 
-    // 1. Red Line Check: Absolutely forbidden metacharacters
-    for forbidden in ['|', ';', '>', '<', '`', '$', '\n'] {
-        if raw_cmd.contains(forbidden) {
-            return PolicyCheckResult::Denied {
-                weight: PERMANENT_BLOCK_WEIGHT,
-                reason: format!("Forbidden shell metacharacter '{}' strictly blocked by policy", forbidden),
-            };
-        }
-    }
-
-    // 2. Security Jail Path Escape Check
+    // 1. Security Jail Path Escape Check
     if raw_cmd.contains("..") {
         return PolicyCheckResult::Denied {
             weight: PERMANENT_BLOCK_WEIGHT,
@@ -122,7 +112,7 @@ pub fn evaluate_command_with_weight(raw_cmd: &str, max_allowed: u32) -> PolicyCh
         };
     }
 
-    // 3. Sensitive file access check
+    // 2. Sensitive file access check
     let lower_cmd = raw_cmd.to_ascii_lowercase();
     for sensitive in [".env", "id_rsa", "id_ed25519", ".pem", ".key", ".aws", ".ssh", "credentials"] {
         if lower_cmd.contains(sensitive) {
@@ -133,14 +123,16 @@ pub fn evaluate_command_with_weight(raw_cmd: &str, max_allowed: u32) -> PolicyCh
         }
     }
 
-    // 4. Split by controlled chaining operator '&&'
-    let parts: Vec<&str> = raw_cmd.split("&&").map(|s| s.trim()).collect();
-    if parts.iter().any(|p| p.is_empty()) {
-        return PolicyCheckResult::Denied {
-            weight: PERMANENT_BLOCK_WEIGHT,
-            reason: "Empty sub-command in '&&' chain".to_string(),
-        };
-    }
+    // 3. Red Line Metacharacter Check & Controlled '&&' Chain Split (quote-aware, no shell)
+    let parts = match split_and_chains(raw_cmd) {
+        Ok(p) => p,
+        Err(reason) => {
+            return PolicyCheckResult::Denied {
+                weight: PERMANENT_BLOCK_WEIGHT,
+                reason,
+            };
+        }
+    };
 
     let is_chained = parts.len() > 1;
     let chain_penalty = if is_chained { 10 } else { 0 };
@@ -149,7 +141,15 @@ pub fn evaluate_command_with_weight(raw_cmd: &str, max_allowed: u32) -> PolicyCh
     let mut parsed_commands = Vec::new();
 
     for part in parts {
-        let tokens: Vec<&str> = part.split_whitespace().collect();
+        let tokens = match tokenize_subcommand(&part) {
+            Ok(t) => t,
+            Err(reason) => {
+                return PolicyCheckResult::Denied {
+                    weight: PERMANENT_BLOCK_WEIGHT,
+                    reason,
+                };
+            }
+        };
         if tokens.is_empty() {
             return PolicyCheckResult::Denied {
                 weight: PERMANENT_BLOCK_WEIGHT,
@@ -170,7 +170,7 @@ pub fn evaluate_command_with_weight(raw_cmd: &str, max_allowed: u32) -> PolicyCh
         if sub_weight > highest_sub_weight {
             highest_sub_weight = sub_weight;
         }
-        parsed_commands.push(part.to_string());
+        parsed_commands.push(part);
     }
 
     let final_weight = (highest_sub_weight + chain_penalty).min(PERMANENT_BLOCK_WEIGHT);
@@ -194,24 +194,211 @@ pub fn evaluate_command_with_weight(raw_cmd: &str, max_allowed: u32) -> PolicyCh
     }
 }
 
-/// Evaluates a single tokenized sub-command against the deterministic rule table.
-fn evaluate_single_subcommand(tokens: &[&str]) -> Result<u32, String> {
-    let program = tokens[0];
-
-    // Explicit Blocklist
-    match program {
-        "rm" | "mv" | "sudo" | "curl" | "wget" | "bash" | "sh" | "zsh" | "ssh" | "scp" |
-        "nc" | "ncat" | "netcat" | "dd" | "chmod" | "chown" | "kill" | "pkill" | "killall" |
-        "reboot" | "shutdown" | "su" | "eval" | "exec" | "alias" => {
-            return Err(format!("Command '{}' is permanently forbidden by policy", program));
+/// Validates red-line metacharacters and splits controlled `'&&'` chains while
+/// respecting single- and double-quoted arguments (so `;` inside quoted
+/// `python -c "..."` snippets is preserved for shell-free `execvp`).
+fn split_and_chains(raw_cmd: &str) -> Result<Vec<String>, String> {
+    for forbidden in ['`', '$', '\n', '\r'] {
+        if raw_cmd.contains(forbidden) {
+            return Err(format!(
+                "Forbidden shell metacharacter '{}' strictly blocked by policy",
+                forbidden
+            ));
         }
-        _ => {}
     }
+
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw_cmd.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            current.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+
+        if in_double {
+            current.push(ch);
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                }
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                current.push(ch);
+            }
+            '"' => {
+                in_double = true;
+                current.push(ch);
+            }
+            '|' | ';' | '>' | '<' => {
+                return Err(format!(
+                    "Forbidden shell metacharacter '{}' strictly blocked by policy",
+                    ch
+                ));
+            }
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    parts.push(current.trim().to_string());
+                    current.clear();
+                } else {
+                    return Err("Forbidden shell metacharacter '&' strictly blocked by policy".to_string());
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+
+    if in_single || in_double {
+        return Err("Unclosed quote in verification command".to_string());
+    }
+
+    parts.push(current.trim().to_string());
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err("Empty sub-command in '&&' chain".to_string());
+    }
+
+    Ok(parts)
+}
+
+/// Tokenizes a single verification sub-command into discrete `argv` elements
+/// without invoking a shell, handling `'...'`, `"..."`, and `\"` / `\\` escapes.
+pub fn tokenize_subcommand(sub_cmd: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = sub_cmd.chars();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                let Some(next) = chars.next() else {
+                    return Err("Trailing backslash in double-quoted argument".to_string());
+                };
+                match next {
+                    '"' | '\\' => current.push(next),
+                    other => {
+                        current.push('\\');
+                        current.push(other);
+                    }
+                }
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            other => {
+                current.push(other);
+                in_token = true;
+            }
+        }
+    }
+
+    if in_single || in_double {
+        return Err("Unclosed quote in verification command".to_string());
+    }
+    if in_token {
+        tokens.push(current);
+    }
+
+    Ok(tokens)
+}
+
+/// Evaluates a single tokenized sub-command against the deterministic rule table.
+fn evaluate_single_subcommand(tokens: &[String]) -> Result<u32, String> {
+    let raw_program = tokens[0].as_str();
+    let basename = raw_program.rsplit('/').next().unwrap_or(raw_program);
+
+    // Explicit Blocklist (check both full path and basename)
+    for candidate in [raw_program, basename] {
+        match candidate {
+            "rm" | "mv" | "sudo" | "curl" | "wget" | "bash" | "sh" | "zsh" | "ssh" | "scp" |
+            "nc" | "ncat" | "netcat" | "dd" | "chmod" | "chown" | "kill" | "pkill" | "killall" |
+            "reboot" | "shutdown" | "su" | "eval" | "exec" | "alias" => {
+                return Err(format!("Command '{}' is permanently forbidden by policy", candidate));
+            }
+            _ => {}
+        }
+    }
+
+    // Relative SWE-bench repo test runners (Eval-only weight 60)
+    if matches!(raw_program, "./tests/runtests.py" | "tests/runtests.py" | "./bin/test" | "bin/test") {
+        return Ok(60);
+    }
+    if matches!(raw_program, "./manage.py" | "manage.py") {
+        return if tokens.get(1).map(|s| s.as_str()) == Some("test") {
+            Ok(60)
+        } else {
+            Err("Only 'manage.py test' is permitted by policy".to_string())
+        };
+    }
+
+    // Normalize safe system/conda/venv binary paths for Python runners
+    const SAFE_BIN_PREFIXES: [&str; 8] = [
+        "/opt/miniconda3/",
+        "/opt/conda/",
+        "/usr/local/bin/",
+        "/usr/bin/",
+        "./venv/bin/",
+        "venv/bin/",
+        "./.venv/bin/",
+        ".venv/bin/",
+    ];
+    let program = if raw_program.contains("/bin/")
+        && SAFE_BIN_PREFIXES.iter().any(|p| raw_program.starts_with(p))
+        && matches!(basename, "python" | "python3" | "pytest" | "tox")
+    {
+        basename
+    } else {
+        raw_program
+    };
 
     match program {
         // === Level 1: Read-Only & Inspection (10 - 20) ===
         "git" => {
-            let sub = tokens.get(1).copied().unwrap_or("");
+            let sub = tokens.get(1).map(|s| s.as_str()).unwrap_or("");
             match sub {
                 "status" | "diff" | "log" | "branch" => Ok(10),
                 // Level 3: Controlled single-file restore/checkout for evaluation error-recovery
@@ -225,7 +412,7 @@ fn evaluate_single_subcommand(tokens: &[&str]) -> Result<u32, String> {
                 }
                 "restore" => {
                     // Only allow: git restore <file> or git restore --staged <file>
-                    if tokens.len() >= 3 && !tokens.iter().any(|&t| t.starts_with('-') && t != "--staged") {
+                    if tokens.len() >= 3 && !tokens.iter().any(|t| t.starts_with('-') && t != "--staged") {
                         Ok(70)
                     } else {
                         Err("Arbitrary git restore flags are forbidden. Only 'git restore <file>' is permitted in eval mode".to_string())
@@ -237,7 +424,7 @@ fn evaluate_single_subcommand(tokens: &[&str]) -> Result<u32, String> {
 
         // === Level 1-3: Rust Ecosystem ===
         "cargo" => {
-            let sub = tokens.get(1).copied().unwrap_or("");
+            let sub = tokens.get(1).map(|s| s.as_str()).unwrap_or("");
             match sub {
                 "check" | "clippy" => Ok(15),
                 "test" => Ok(30),
@@ -249,7 +436,7 @@ fn evaluate_single_subcommand(tokens: &[&str]) -> Result<u32, String> {
 
         // === Level 1-3: Go Ecosystem ===
         "go" => {
-            let sub = tokens.get(1).copied().unwrap_or("");
+            let sub = tokens.get(1).map(|s| s.as_str()).unwrap_or("");
             match sub {
                 "vet" => Ok(15),
                 "test" => Ok(30),
@@ -261,11 +448,11 @@ fn evaluate_single_subcommand(tokens: &[&str]) -> Result<u32, String> {
         // === Level 2-3: JavaScript / TypeScript Ecosystem ===
         "jest" => Ok(30),
         "npm" | "pnpm" | "yarn" | "bun" => {
-            let sub = tokens.get(1).copied().unwrap_or("");
+            let sub = tokens.get(1).map(|s| s.as_str()).unwrap_or("");
             match sub {
                 "test" => Ok(30),
                 "run" => {
-                    let task = tokens.get(2).copied().unwrap_or("");
+                    let task = tokens.get(2).map(|s| s.as_str()).unwrap_or("");
                     match task {
                         "test" | "check" | "lint" => Ok(30),
                         "build" => Ok(50),
@@ -277,23 +464,37 @@ fn evaluate_single_subcommand(tokens: &[&str]) -> Result<u32, String> {
             }
         }
 
-        // === Level 2: Python Testing ===
+        // === Level 2-3: Python Testing (Dev + SWE-bench Eval) ===
         "pytest" => Ok(30),
+        "tox" => Ok(35),
         "python" | "python3" => {
-            if tokens.len() >= 3 && tokens[1] == "-m" {
-                match tokens[2] {
-                    "unittest" | "pytest" => Ok(30),
-                    _ => Err(format!("Python module execution 'python -m {}' is not in verification whitelist", tokens[2])),
+            let mut idx = 1usize;
+            while idx < tokens.len() {
+                let arg = tokens[idx].as_str();
+                match arg {
+                    "-u" | "-B" | "-E" | "-s" | "-S" | "-O" | "-q" => idx += 1,
+                    "-W" | "-X" => idx += 2,
+                    _ if arg.starts_with("-W") || arg.starts_with("-X") => idx += 1,
+                    _ => break,
                 }
-            } else {
-                Err("Direct Python interpreter execution forbidden. Only 'python -m unittest/pytest' allowed".to_string())
+            }
+            match tokens.get(idx).map(|s| s.as_str()) {
+                Some("-m") => match tokens.get(idx + 1).map(|s| s.as_str()) {
+                    Some("unittest" | "pytest" | "doctest" | "mypy" | "flake8") => Ok(30),
+                    Some("django") if tokens.get(idx + 2).map(|s| s.as_str()) == Some("test") => Ok(35),
+                    Some(other) => Err(format!("Python module execution 'python -m {}' is not in verification whitelist", other)),
+                    None => Err("Missing module name after 'python -m'".to_string()),
+                },
+                Some("-c") if tokens.get(idx + 1).is_some() => Ok(60),
+                Some(script) if !script.starts_with('-') => Ok(60),
+                _ => Err("Interactive or unsupported Python invocation forbidden; use 'python -m pytest/unittest', 'python <script>', or 'python -c <code>' (eval mode)".to_string()),
             }
         }
 
         // === Level 2: Ruby Testing ===
         "bundle" => {
             if tokens.len() >= 3 && tokens[1] == "exec" {
-                match tokens[2] {
+                match tokens[2].as_str() {
                     "rspec" | "rake" => Ok(30),
                     _ => Err(format!("Bundle exec target '{}' is not permitted", tokens[2])),
                 }
@@ -307,7 +508,7 @@ fn evaluate_single_subcommand(tokens: &[&str]) -> Result<u32, String> {
         "cmake" => Ok(60),
         "ctest" => Ok(60),
         "make" => {
-            let sub = tokens.get(1).copied().unwrap_or("");
+            let sub = tokens.get(1).map(|s| s.as_str()).unwrap_or("");
             match sub {
                 "test" | "check" => Ok(35),
                 "" | "build" | "all" => Ok(60),
@@ -318,7 +519,7 @@ fn evaluate_single_subcommand(tokens: &[&str]) -> Result<u32, String> {
         // === Level 3: Java & JVM Ecosystem ===
         "javac" => Ok(50),
         "mvn" => {
-            let sub = tokens.get(1).copied().unwrap_or("");
+            let sub = tokens.get(1).map(|s| s.as_str()).unwrap_or("");
             match sub {
                 "test" => Ok(30),
                 "compile" | "package" | "verify" => Ok(60),
@@ -326,7 +527,7 @@ fn evaluate_single_subcommand(tokens: &[&str]) -> Result<u32, String> {
             }
         }
         "gradle" | "./gradlew" => {
-            let sub = tokens.get(1).copied().unwrap_or("");
+            let sub = tokens.get(1).map(|s| s.as_str()).unwrap_or("");
             match sub {
                 "test" | "check" => Ok(30),
                 "build" | "assemble" => Ok(60),
@@ -435,5 +636,90 @@ mod tests {
 
         // Sensitive files
         assert!(matches!(evaluate_command("cat .env"), PolicyCheckResult::Denied { weight: 100, .. }));
+    }
+
+    #[test]
+    fn test_tokenize_subcommand_quotes_and_escapes() {
+        let tokens = tokenize_subcommand(r#"pytest -k "test_a or test_b" "" -q"#).unwrap();
+        assert_eq!(tokens, vec!["pytest", "-k", "test_a or test_b", "", "-q"]);
+
+        let py_tokens = tokenize_subcommand(r#"python -c "import re; re.match(r'\d+', \"12\")""#).unwrap();
+        assert_eq!(
+            py_tokens,
+            vec!["python", "-c", r#"import re; re.match(r'\d+', "12")"#]
+        );
+
+        assert!(tokenize_subcommand(r#"pytest -k "unclosed"#).is_err());
+        assert!(tokenize_subcommand(r#"pytest -k 'unclosed"#).is_err());
+        assert!(tokenize_subcommand(r#"python -c "abc\"#).is_err());
+    }
+
+    #[test]
+    fn test_swe_bench_python_runners_and_conda_paths() {
+        // Conda pytest with quoted -k expression works in both dev (40) and eval (75)
+        let res = evaluate_command_with_weight(
+            r#"/opt/miniconda3/envs/testbed/bin/pytest -k "test_one or test_two""#,
+            40,
+        );
+        assert!(matches!(res, PolicyCheckResult::Allowed { weight: 30, .. }));
+
+        // `python -m django test` and `tox` allowed at weight 35
+        let res = evaluate_command_with_weight("python -m django test auth_tests", 40);
+        assert!(matches!(res, PolicyCheckResult::Allowed { weight: 35, .. }));
+
+        let res = evaluate_command_with_weight("tox -e py39", 40);
+        assert!(matches!(res, PolicyCheckResult::Allowed { weight: 35, .. }));
+
+        // Django runtests.py / SymPy bin/test denied in dev (40), allowed in eval (75)
+        assert!(matches!(
+            evaluate_command_with_weight("./tests/runtests.py queries", 40),
+            PolicyCheckResult::Denied { weight: 60, .. }
+        ));
+        assert!(matches!(
+            evaluate_command_with_weight("./tests/runtests.py queries", 75),
+            PolicyCheckResult::Allowed { weight: 60, .. }
+        ));
+        assert!(matches!(
+            evaluate_command_with_weight("python tests/runtests.py queries", 40),
+            PolicyCheckResult::Denied { weight: 60, .. }
+        ));
+        assert!(matches!(
+            evaluate_command_with_weight("python tests/runtests.py queries", 75),
+            PolicyCheckResult::Allowed { weight: 60, .. }
+        ));
+        assert!(matches!(
+            evaluate_command_with_weight("bin/test sympy/core/tests/test_arit.py", 75),
+            PolicyCheckResult::Allowed { weight: 60, .. }
+        ));
+
+        // python3 -c with quoted semicolon: denied in dev (40), allowed in eval (75)
+        assert!(matches!(
+            evaluate_command_with_weight(r#"python3 -c "import sys; print(sys.version)""#, 40),
+            PolicyCheckResult::Denied { weight: 60, .. }
+        ));
+        assert!(matches!(
+            evaluate_command_with_weight(r#"python3 -c "import sys; print(sys.version)""#, 75),
+            PolicyCheckResult::Allowed { weight: 60, .. }
+        ));
+
+        // Unquoted semicolon or unsafe binary paths remain permanently blocked (weight 100)
+        assert!(matches!(
+            evaluate_command_with_weight(r#"python3 -c "print(1)"; rm -rf /"#, 99),
+            PolicyCheckResult::Denied { weight: 100, .. }
+        ));
+        assert!(matches!(
+            evaluate_command_with_weight("/usr/bin/rm -rf /", 99),
+            PolicyCheckResult::Denied { weight: 100, .. }
+        ));
+        assert!(matches!(
+            evaluate_command_with_weight("/tmp/evil/bin/python -c 'print(1)'", 99),
+            PolicyCheckResult::Denied { weight: 100, .. }
+        ));
+
+        // Bare python REPL remains forbidden (weight 100)
+        assert!(matches!(
+            evaluate_command_with_weight("python", 99),
+            PolicyCheckResult::Denied { weight: 100, .. }
+        ));
     }
 }
