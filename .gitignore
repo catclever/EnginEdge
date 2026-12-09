@@ -13,6 +13,13 @@ datasets/*redemption*
 datasets/*remaining*
 datasets/*reverify*
 
+# Local environment & config files (Do NOT commit)
+.env
+.env.*
+.enginedge.conf
+*.local.conf
+
+
 
 # Added by cargo
 #

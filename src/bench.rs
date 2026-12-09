@@ -1,3 +1,24 @@
+/*
+ * TASK ID: multi_model_cli_bench_support_027
+ *
+ * 1. What was implemented/fixed:
+ *    - Extended `BenchOptions` with `pub model: Option<String>` to support orthogonal model override during benchmark execution.
+ *    - Updated `run_benchmark` to inject decoupled `"model"` parameter into the WebSocket `init` payload when provided.
+ *    - Enhanced benchmark scorecard generation with `generate_markdown_report`, embedding evaluation target header:
+ *      `> 🏷️ **Evaluation Target**: Profile: `...` | Model: `...``
+ *    - Updated unit test initializers (`test_bench_dry_run`) to include `model: None`.
+ *
+ * 2. Method used:
+ *    - Added `model` field to `BenchOptions`.
+ *    - In `run_benchmark`, conditionally inserted `"model"` into `init_payload` serde_json Map.
+ *    - Extracted report markdown construction into `generate_markdown_report(report: &BenchReport, options: &BenchOptions) -> String` and invoked it from `write_report`.
+ *    - Fixed `options` borrow semantics in `run_benchmark` by borrowing `&options.langs` instead of moving `options.langs`.
+ *
+ * 3. Caveats for future development:
+ *    - When extending `BenchOptions` in tests or harnesses, all struct literals must explicitly specify `model`.
+ *    - If new report output formats (e.g. HTML or CSV) are added, ensure they record both profile and model targets for consistent multi-model tracking.
+ */
+
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -72,6 +93,7 @@ pub struct BenchOptions {
     pub log_dir: String,
     pub hub_url: Option<String>,
     pub profile: Option<String>,
+    pub model: Option<String>,
     pub dry_run: bool,
     pub timeout_secs: u64,
     pub max_turns: usize,
@@ -377,12 +399,17 @@ pub async fn run_benchmark(options: BenchOptions) -> anyhow::Result<BenchReport>
     // Switch to Eval mode for benchmark execution
     policy::init_policy("eval", None);
 
-    let allowed_langs: Vec<String> = options.langs;
-    let tasks = load_tasks(options.dataset_path.as_deref(), &allowed_langs, options.limit);
+    let allowed_langs = &options.langs;
+    let tasks = load_tasks(options.dataset_path.as_deref(), allowed_langs, options.limit);
     let total_tasks = tasks.len();
 
     eprintln!("🎯 [EnginEdge Bench] Starting benchmark evaluation on {} tasks", total_tasks);
-    eprintln!("📋 [EnginEdge Bench] Languages: {:?}", allowed_langs);
+    eprintln!("📋 [EnginEdge Bench] Languages: {:?}", options.langs);
+    eprintln!(
+        "🏷️ [EnginEdge Bench] Target Route -> Profile: [{}], Model: [{}]",
+        options.profile.as_deref().unwrap_or("default"),
+        options.model.as_deref().unwrap_or("profile-default")
+    );
     eprintln!("🛡️ [EnginEdge Bench] Active Policy: {}\n", policy::get_policy_summary());
 
     // Clean up any leftover host sandboxes or build caches before starting
@@ -454,7 +481,7 @@ pub async fn run_benchmark(options: BenchOptions) -> anyhow::Result<BenchReport>
             if b.wait_for_connection(Duration::from_secs(15)).await {
                 let mut event_rx = b.subscribe_events();
 
-                let mut sys_prompt = "You are EnginEdge Autonomous Agent evaluating a coding benchmark. Inspect the codebase, solve the problem by writing or replacing symbols, verify with tests, and complete the task. For long implementations (>3KB), avoid single-call giant writes that risk token truncation; write the initial skeleton and split into chunks with 'append_file' (or 'append: true') or replace symbols iteratively with 'replace_symbol'.".to_string();
+                let mut sys_prompt = "You are EnginEdge Autonomous Agent evaluating a coding benchmark. Inspect the codebase, solve the problem using 'edit_file', 'replace_symbol' (with qualified ClassName.method_name), or 'write_file', verify with tests, and complete the task. For long implementations (>3KB), avoid single-call giant writes that risk token truncation; write the initial skeleton and split into chunks with 'append_file' (or 'append: true') or edit iteratively with 'edit_file' / 'replace_symbol'.".to_string();
                 let kb_summaries = crate::knowledge::get_kb_summaries();
                 let mut kb_enabled = false;
 
@@ -469,95 +496,99 @@ pub async fn run_benchmark(options: BenchOptions) -> anyhow::Result<BenchReport>
                     }
                 }
 
-                    let init_payload = json!({
-                        "type": "init",
-                        "task_name": format!("bench_{}", task.id),
-                        "prompt": task.prompt,
-                        "system_prompt": sys_prompt,
-                        "llm_profile": options.profile.clone().unwrap_or_else(|| "default".to_string()),
-                        "tools": crate::tools::all_local_tool_schemas(kb_enabled),
-                        "max_turns": options.max_turns,
-                    });
+                let mut init_payload = json!({
+                    "type": "init",
+                    "task_name": format!("bench_{}", task.id),
+                    "prompt": task.prompt,
+                    "system_prompt": sys_prompt,
+                    "llm_profile": options.profile.clone().unwrap_or_else(|| "default".to_string()),
+                    "tools": crate::tools::all_local_tool_schemas(kb_enabled),
+                    "max_turns": options.max_turns,
+                });
 
-                    if let Err(e) = b.send_raw(init_payload.to_string()).await {
-                        let err_str = format!("Failed to dispatch task to Cloud Bridge: {}", e);
-                        trace_log.push_str(&format!("[FATAL ERROR] {}\n", err_str));
-                        error_msg = Some(err_str);
-                    } else {
-                        let mut timeout = Duration::from_secs(options.timeout_secs);
-                        let timeout_instant = Instant::now();
-                        let mut last_activity_instant = Instant::now();
-                        const MAX_LEASE_EXTENSIONS: usize = 2;
-                        const LEASE_STEP_SECS: u64 = 60;
+                if let Some(ref m) = options.model {
+                    init_payload["model"] = json!(m);
+                }
 
-                        while timeout_instant.elapsed() < timeout {
-                            // Dynamic Lease Renewal: If < 15s remaining and model made progress in last 30s
-                            let remaining = timeout.saturating_sub(timeout_instant.elapsed());
-                            if remaining < Duration::from_secs(15)
-                                && lease_extensions < MAX_LEASE_EXTENSIONS
-                                && last_activity_instant.elapsed() < Duration::from_secs(30)
-                            {
-                                lease_extensions += 1;
-                                timeout += Duration::from_secs(LEASE_STEP_SECS);
-                                trace_log.push_str(&format!(
-                                    "[LEASE_RENEWAL #{}] Active progress detected (last activity {}s ago). Extended timeout by +{}s to {}s total.\n",
-                                    lease_extensions, last_activity_instant.elapsed().as_secs(), LEASE_STEP_SECS, timeout.as_secs()
-                                ));
-                                eprintln!(
-                                    "⏳ [Lease Extension #{}] Active progress detected! Granted +{}s extension (Total: {}s)",
-                                    lease_extensions, LEASE_STEP_SECS, timeout.as_secs()
-                                );
-                            }
+                if let Err(e) = b.send_raw(init_payload.to_string()).await {
+                    let err_str = format!("Failed to dispatch task to Cloud Bridge: {}", e);
+                    trace_log.push_str(&format!("[FATAL ERROR] {}\n", err_str));
+                    error_msg = Some(err_str);
+                } else {
+                    let mut timeout = Duration::from_secs(options.timeout_secs);
+                    let timeout_instant = Instant::now();
+                    let mut last_activity_instant = Instant::now();
+                    const MAX_LEASE_EXTENSIONS: usize = 2;
+                    const LEASE_STEP_SECS: u64 = 60;
 
-                            match tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await {
-                                Ok(Ok(event)) => {
-                                    last_activity_instant = Instant::now();
-                                    match event {
-                                        BridgeEvent::StreamEvent { event, data } => {
-                                            if event == "thought" {
-                                                thought_steps += 1;
-                                                let t_text = data.as_str().unwrap_or("");
-                                                trace_log.push_str(&format!("[THOUGHT #{}] {}\n", thought_steps, t_text));
-                                                eprintln!("💭 [Thought] {}", t_text);
-                                            } else if event == "tool_call_start" {
-                                                total_tool_calls += 1;
-                                                let tool_name = data.get("tool").and_then(|t| t.as_str()).unwrap_or("");
-                                                if matches!(tool_name, "get_outline" | "read_symbol" | "replace_symbol") {
-                                                    ast_tool_calls += 1;
-                                                } else if matches!(tool_name, "read_file" | "write_file" | "grep_search" | "list_files") {
-                                                    file_tool_calls += 1;
-                                                }
-                                                trace_log.push_str(&format!("[TOOL_CALL #{}] {}\n", total_tool_calls, data));
-                                                eprintln!("🛠️ [Tool Call] {}", data);
-                                            } else if event == "tool_call_end" {
-                                                trace_log.push_str(&format!("[TOOL_RESULT] {}\n", data));
-                                                eprintln!("✔️ [Tool Result] {}", data);
+                    while timeout_instant.elapsed() < timeout {
+                        // Dynamic Lease Renewal: If < 15s remaining and model made progress in last 30s
+                        let remaining = timeout.saturating_sub(timeout_instant.elapsed());
+                        if remaining < Duration::from_secs(15)
+                            && lease_extensions < MAX_LEASE_EXTENSIONS
+                            && last_activity_instant.elapsed() < Duration::from_secs(30)
+                        {
+                            lease_extensions += 1;
+                            timeout += Duration::from_secs(LEASE_STEP_SECS);
+                            trace_log.push_str(&format!(
+                                "[LEASE_RENEWAL #{}] Active progress detected (last activity {}s ago). Extended timeout by +{}s to {}s total.\n",
+                                lease_extensions, last_activity_instant.elapsed().as_secs(), LEASE_STEP_SECS, timeout.as_secs()
+                            ));
+                            eprintln!(
+                                "⏳ [Lease Extension #{}] Active progress detected! Granted +{}s extension (Total: {}s)",
+                                lease_extensions, LEASE_STEP_SECS, timeout.as_secs()
+                            );
+                        }
+
+                        match tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await {
+                            Ok(Ok(event)) => {
+                                last_activity_instant = Instant::now();
+                                match event {
+                                    BridgeEvent::StreamEvent { event, data } => {
+                                        if event == "thought" {
+                                            thought_steps += 1;
+                                            let t_text = data.as_str().unwrap_or("");
+                                            trace_log.push_str(&format!("[THOUGHT #{}] {}\n", thought_steps, t_text));
+                                            eprintln!("💭 [Thought] {}", t_text);
+                                        } else if event == "tool_call_start" {
+                                            total_tool_calls += 1;
+                                            let tool_name = data.get("tool").and_then(|t| t.as_str()).unwrap_or("");
+                                            if matches!(tool_name, "get_outline" | "read_symbol" | "replace_symbol") {
+                                                ast_tool_calls += 1;
+                                            } else if matches!(tool_name, "read_file" | "write_file" | "edit_file" | "grep_search" | "list_files") {
+                                                file_tool_calls += 1;
                                             }
-                                        }
-                                        BridgeEvent::Finished { result, status } => {
-                                            trace_log.push_str(&format!("[FINISHED] Status: {}, Result: {}\n", status, result));
-                                            eprintln!("🏁 [Finished] Status: {}", status);
-                                            break;
-                                        }
-                                        BridgeEvent::Error { message } => {
-                                            trace_log.push_str(&format!("[AGENT ERROR] {}\n", message));
-                                            eprintln!("❌ [Error] {}", message);
-                                            error_msg = Some(message);
-                                            break;
+                                            trace_log.push_str(&format!("[TOOL_CALL #{}] {}\n", total_tool_calls, data));
+                                            eprintln!("🛠️ [Tool Call] {}", data);
+                                        } else if event == "tool_call_end" {
+                                            trace_log.push_str(&format!("[TOOL_RESULT] {}\n", data));
+                                            eprintln!("✔️ [Tool Result] {}", data);
                                         }
                                     }
+                                    BridgeEvent::Finished { result, status } => {
+                                        trace_log.push_str(&format!("[FINISHED] Status: {}, Result: {}\n", status, result));
+                                        eprintln!("🏁 [Finished] Status: {}", status);
+                                        break;
+                                    }
+                                    BridgeEvent::Error { message } => {
+                                        trace_log.push_str(&format!("[AGENT ERROR] {}\n", message));
+                                        eprintln!("❌ [Error] {}", message);
+                                        error_msg = Some(message);
+                                        break;
+                                    }
                                 }
-                                Ok(Err(_)) => break,
-                                Err(_) => continue,
                             }
+                            Ok(Err(_)) => break,
+                            Err(_) => continue,
                         }
                     }
-                } else {
-                    let err_str = "Cloud bridge not connected".to_string();
-                    trace_log.push_str(&format!("[FATAL ERROR] {}\n", err_str));
-                    eprintln!("❌ [Bridge] Failed to connect to Cloud Bridge within 15s");
-                    error_msg = Some(err_str);
                 }
+            } else {
+                let err_str = "Cloud bridge not connected".to_string();
+                trace_log.push_str(&format!("[FATAL ERROR] {}\n", err_str));
+                eprintln!("❌ [Bridge] Failed to connect to Cloud Bridge within 15s");
+                error_msg = Some(err_str);
+            }
         } else {
             trace_log.push_str("[DRY RUN] Cloud LLM inference skipped.\n");
         }
@@ -612,7 +643,7 @@ pub async fn run_benchmark(options: BenchOptions) -> anyhow::Result<BenchReport>
     cleanup_host_bench_junk();
 
     let report = compile_report(task_results, overall_start.elapsed().as_millis());
-    write_report(&report, &abs_output_path)?;
+    write_report(&report, &options, &abs_output_path)?;
 
     Ok(report)
 }
@@ -741,10 +772,15 @@ fn compile_report(results: Vec<TaskResult>, total_duration_ms: u128) -> BenchRep
     }
 }
 
-fn write_report(report: &BenchReport, output_path: &Path) -> anyhow::Result<()> {
+pub fn generate_markdown_report(report: &BenchReport, options: &BenchOptions) -> String {
     let mut md = String::new();
 
     md.push_str("# 🚀 EnginEdge Benchmark Evaluation Scorecard\n\n");
+    md.push_str(&format!(
+        "> 🏷️ **Evaluation Target**: Profile: `{}` | Model: `{}`\n\n",
+        options.profile.as_deref().unwrap_or("default"),
+        options.model.as_deref().unwrap_or("profile-default")
+    ));
     md.push_str("- **Target Model**: DeepSeek-V4.1-Flash (Cloud)\n");
     md.push_str("- **Harness & Framework**: EnginEdge Edge Agent (AST Engine + Safety Policy)\n");
     md.push_str(&format!("- **Official DeepSeek Baseline (Aider Polyglot -1017)**: `{:.1}%`\n", report.official_baseline_score));
@@ -774,7 +810,7 @@ fn write_report(report: &BenchReport, output_path: &Path) -> anyhow::Result<()> 
 
     md.push_str("## 🌐 Language Breakdown\n\n");
     md.push_str("| Language | Tasks | Passed | Pass Rate | Avg Time | AST Tool Calls | File Tool Calls |\n");
-    md.push_str("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |\n");
+    md.push_str("| :--- | :---: | :---: | :---: | :---: | :---: |\n");
 
     let mut sorted_langs: Vec<_> = report.lang_stats.iter().collect();
     sorted_langs.sort_by_key(|(k, _)| (*k).clone());
@@ -854,6 +890,12 @@ fn write_report(report: &BenchReport, output_path: &Path) -> anyhow::Result<()> 
             md.push_str("\n```\n\n</details>\n\n");
         }
     }
+
+    md
+}
+
+fn write_report(report: &BenchReport, options: &BenchOptions, output_path: &Path) -> anyhow::Result<()> {
+    let md = generate_markdown_report(report, options);
 
     if let Some(parent) = output_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -951,6 +993,7 @@ mod tests {
             log_dir: "target/test_bench_logs".to_string(),
             hub_url: None,
             profile: None,
+            model: None,
             dry_run: true,
             timeout_secs: 5,
             max_turns: 50,
@@ -964,6 +1007,7 @@ mod tests {
         assert!(Path::new("target/test_dry_run_report.md").exists());
         let report_content = fs::read_to_string("target/test_dry_run_report.md").unwrap();
         assert!(report_content.contains("Failure Diagnostics"));
+        assert!(report_content.contains("Evaluation Target"));
 
         assert!(Path::new("target/test_bench_logs/rust_lru_cache.log").exists());
         let log_content = fs::read_to_string("target/test_bench_logs/rust_lru_cache.log").unwrap();

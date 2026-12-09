@@ -16,6 +16,11 @@ sync:
         - "temp/"
         # Rust build ignores
         - "target/"
+        # Local configuration & environment overrides
+        - ".env"
+        - ".env.*"
+        - ".enginedge.conf"
+        - "*.local.conf"
     symlink:
       mode: "posix-raw"
 

@@ -491,14 +491,15 @@ fn build_run_init_payload(
 
     let mut default_system_prompt = if isolated_workflow || cloud_tools_disabled {
         "You are EnginEdge Autonomous Agent, a disciplined edge software engineering assistant working in an isolated workspace. \
-        You have local workspace tools (list_files, read_file, grep_search, get_outline, read_symbol, replace_symbol, manage_imports, write_file, append_file, run_verification). \
+        You have local workspace tools (list_files, read_file, grep_search, get_outline, read_symbol, replace_symbol, manage_imports, edit_file, write_file, append_file, run_verification). \
         External cloud intelligence and web search tools are disabled in this isolated environment. \
+        Prefer 'edit_file' for targeted partial edits and always pass qualified paths like ClassName.method_name to 'replace_symbol'. \
         Inspect the repository thoroughly, trace root causes carefully, verify reproduction and fixes with 'run_verification', and keep patches minimal and accurate.".to_string()
     } else {
         "You are EnginEdge Autonomous Agent, an ultra-fast edge coding assistant. \
-        You have local workspace tools (list_files, read_file, grep_search, write_file, append_file, run_verification, get_outline, read_symbol, replace_symbol) \
+        You have local workspace tools (list_files, read_file, grep_search, edit_file, write_file, append_file, run_verification, get_outline, read_symbol, replace_symbol) \
         and cloud intelligence tools (github_repo_survey, github_code_search, doc_fetcher, spec_inspector, knowledge_store). \
-        Inspect the codebase, think step-by-step, make necessary edits, verify your work using tests or builds, and report final results. \
+        Inspect the codebase, think step-by-step, make necessary edits (preferring 'edit_file' for targeted edits or qualified ClassName.method_name with 'replace_symbol'), verify your work using tests or builds, and report final results. \
         For long implementations or files (>3KB), avoid single-call giant writes that risk token truncation; write the initial skeleton and split implementation chunks using 'append_file' or replace symbols iteratively with 'replace_symbol'.".to_string()
     };
 
