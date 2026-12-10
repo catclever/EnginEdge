@@ -940,7 +940,7 @@ pub fn run_verification_tool_def() -> Tool {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Verification command or safe '&&' chain evaluated by security policy engine (Eval mode also supports safe pipes, /tmp or /dev/null or 2>&1 redirects, workspace cd including /testbed, and benign Python env prefixes like PYTHONPATH=. or PYTHONUNBUFFERED=1)"
+                    "description": "Verification command or safe '&&' chain evaluated by security policy engine (Eval mode also supports ';' chains, safe pipes, /tmp or /dev/null or 2>&1 redirects, read-only POSIX inspection tools, workspace mkdir/touch/rm -f/git clean -f, workspace cd including /testbed, and benign Python env prefixes like PYTHONPATH=. or PYTHONUNBUFFERED=1)"
                 },
                 "timeout_secs": {
                     "type": "integer",
@@ -2243,9 +2243,6 @@ mod tests {
             .contains("timed out and was terminated"));
 
         // 7. Benign Python env prefixes in Eval mode (rejected in Dev mode)
-        // Fix: use `os.getenv(...)` instead of `os.environ[...]` so the test command does not
-        // contain the `.env` substring intentionally blocked by the sensitive-file guard in `policy.rs`.
-        // Caveat: avoid `.env` substrings (like `os.environ`) in verification command tests.
         let env_cmd = json!({
             "command": r#"PYTHONPATH=. PYTHONUNBUFFERED=1 python3 -c "import os; print(os.getenv('PYTHONPATH'), os.getenv('PYTHONUNBUFFERED'))""#
         });
@@ -2256,6 +2253,73 @@ mod tests {
         let env_json: Value = serde_json::from_str(text).unwrap();
         assert_eq!(env_json["success"], true);
         assert_eq!(env_json["stdout"].as_str().unwrap().trim(), ". 1");
+
+        // Verify `.env` boundary check does not false-positive on `os.environ[...]`
+        let environ_cmd = json!({
+            "command": r#"PYTHONPATH=. PYTHONUNBUFFERED=1 python3 -c "import os; print(os.environ['PYTHONPATH'], os.environ['PYTHONUNBUFFERED'])""#
+        });
+        assert!(execute_run_verification_with_policy(Some(environ_cmd.clone()), dev_mode, 40).is_err());
+        let environ_res = execute_run_verification_with_policy(Some(environ_cmd), eval_mode, 75).unwrap();
+        assert_eq!(environ_res.is_error, None);
+        let Content::Text { text } = &environ_res.content[0];
+        let environ_json: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(environ_json["success"], true);
+        assert_eq!(environ_json["stdout"].as_str().unwrap().trim(), ". 1");
+
+        // 8. Semicolon ';' chaining in Eval mode (rejected in Dev mode)
+        let semi_cmd = json!({
+            "command": r#"pwd; python3 -c "print('semi_ok')""#
+        });
+        assert!(execute_run_verification_with_policy(Some(semi_cmd.clone()), dev_mode, 40).is_err());
+        let semi_res = execute_run_verification_with_policy(Some(semi_cmd), eval_mode, 75).unwrap();
+        assert_eq!(semi_res.is_error, None);
+        let Content::Text { text } = &semi_res.content[0];
+        let semi_json: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(semi_json["success"], true);
+        assert!(semi_json["stdout"].as_str().unwrap().contains("semi_ok"));
+
+        // 9. Standalone POSIX inspection (`grep`) and safe `/tmp` `touch` + `rm -f` in Eval mode (rejected in Dev mode)
+        let tmp_touch_file = format!("/tmp/enginedge_038_touch_{}.txt", std::process::id());
+        let touch_cmd = json!({
+            "command": format!("touch {}", tmp_touch_file)
+        });
+        assert!(execute_run_verification_with_policy(Some(touch_cmd.clone()), dev_mode, 40).is_err());
+        let touch_res = execute_run_verification_with_policy(Some(touch_cmd), eval_mode, 75).unwrap();
+        assert_eq!(touch_res.is_error, None);
+        assert!(std::path::Path::new(&tmp_touch_file).exists());
+        let rm_touch_res = execute_run_verification_with_policy(
+            Some(json!({ "command": format!("rm -f {}", tmp_touch_file) })),
+            eval_mode,
+            75,
+        )
+        .unwrap();
+        assert_eq!(rm_touch_res.is_error, None);
+        assert!(!std::path::Path::new(&tmp_touch_file).exists());
+
+        let tmp_posix_file = format!("/tmp/enginedge_038_test_{}.txt", std::process::id());
+        std::fs::write(&tmp_posix_file, "alpha_038\nbeta_038\n").unwrap();
+
+        let grep_cmd = json!({
+            "command": format!("grep -n beta_038 {}", tmp_posix_file)
+        });
+        assert!(execute_run_verification_with_policy(Some(grep_cmd.clone()), dev_mode, 40).is_err());
+        let grep_res = execute_run_verification_with_policy(Some(grep_cmd), eval_mode, 75).unwrap();
+        assert_eq!(grep_res.is_error, None);
+        let Content::Text { text } = &grep_res.content[0];
+        let grep_json: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(grep_json["success"], true);
+        assert!(grep_json["stdout"].as_str().unwrap().contains("2:beta_038"));
+
+        let rm_cmd = json!({
+            "command": format!("rm -f {}", tmp_posix_file)
+        });
+        assert!(execute_run_verification_with_policy(Some(rm_cmd.clone()), dev_mode, 40).is_err());
+        let rm_res = execute_run_verification_with_policy(Some(rm_cmd), eval_mode, 75).unwrap();
+        assert_eq!(rm_res.is_error, None);
+        let Content::Text { text } = &rm_res.content[0];
+        let rm_json: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(rm_json["success"], true);
+        assert!(!std::path::Path::new(&tmp_posix_file).exists());
     }
 
     #[test]

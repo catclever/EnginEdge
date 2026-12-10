@@ -73,7 +73,7 @@ pub fn get_policy_summary() -> String {
     let weight = get_max_weight();
     match mode {
         PolicyMode::Dev => format!("Dev Mode (Max Weight: {}) - Safe development, unit tests & linting allowed", weight),
-        PolicyMode::Eval => format!("Eval Mode (Max Weight: {}) - Benchmark extended: multi-language builds, multiline python -c, python -m, benign python env prefixes, git inspect/stash, workspace cd (/testbed), safe pipes & redirects allowed", weight),
+        PolicyMode::Eval => format!("Eval Mode (Max Weight: {}) - Benchmark extended: multi-language builds, multiline python -c, python -m, benign python env prefixes, git inspect/stash/rollback/clean -f, read-only POSIX tools (grep/rg/cat/head/tail/ls/find/wc/pwd/which/nl/sed -n), workspace mkdir/touch/rm -f, workspace cd (/testbed), ';'/&& chains, safe pipes & redirects allowed", weight),
         PolicyMode::Custom => format!("Custom Policy (Max Weight: {})", weight),
     }
 }
@@ -89,6 +89,49 @@ pub enum PolicyCheckResult {
         weight: u32,
         reason: String,
     },
+}
+
+/// Bug fix: `lower_cmd.contains(".env")` produced false positives on Python attributes such as
+/// `os.environ`, `sys.env`, `self.env`, and `my_obj.env_var`.
+/// Method: inspect every `".env"` occurrence and require non-identifier preceding boundary and a
+/// valid separator/suffix boundary after `".env"` (matching `.env`, `.env.local`, `.env_prod`,
+/// `.env-dev`, `.env*`, etc. while ignoring `.environ`, `.environment`, `.envy`).
+/// Caveat: expects an ASCII-lowercased command string so case variants like `.ENV` are also caught.
+fn matches_dotenv_secret(lower_cmd: &str) -> bool {
+    for (idx, _) in lower_cmd.match_indices(".env") {
+        let prev_char = lower_cmd[..idx].chars().next_back();
+        let next_char = lower_cmd[idx + 4..].chars().next();
+
+        let prev_ok = prev_char.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        let next_ok = next_char.is_none_or(|c| {
+            c.is_ascii_whitespace()
+                || matches!(
+                    c,
+                    '.' | '_'
+                        | '-'
+                        | '/'
+                        | '*'
+                        | '?'
+                        | '\''
+                        | '"'
+                        | ')'
+                        | ']'
+                        | '}'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '>'
+                        | '<'
+                        | '|'
+                        | '&'
+                )
+        });
+
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
 }
 
 /// Evaluates command string against fixed, deterministic security rules (0-100 scale) using current mode and max weight.
@@ -130,7 +173,13 @@ pub fn evaluate_command_with_policy(
 
     // 2. Sensitive file access check
     let lower_cmd = raw_cmd.to_ascii_lowercase();
-    for sensitive in [".env", "id_rsa", "id_ed25519", ".pem", ".key", ".aws", ".ssh", "credentials"] {
+    if matches_dotenv_secret(&lower_cmd) {
+        return PolicyCheckResult::Denied {
+            weight: PERMANENT_BLOCK_WEIGHT,
+            reason: "Access to sensitive file or pattern '.env' blocked by policy. Hint: avoid accessing credentials, keys, or '.env' files.".to_string(),
+        };
+    }
+    for sensitive in ["id_rsa", "id_ed25519", ".pem", ".key", ".aws", ".ssh", "credentials"] {
         if lower_cmd.contains(sensitive) {
             return PolicyCheckResult::Denied {
                 weight: PERMANENT_BLOCK_WEIGHT,
@@ -142,9 +191,9 @@ pub fn evaluate_command_with_policy(
         }
     }
 
-    // 3. Red Line Metacharacter Check & Controlled '&&' Chain Split (quote-aware)
-    let parts = match split_and_chains_for_mode(raw_cmd, mode) {
-        Ok(p) => p,
+    // 3. Red Line Metacharacter Check & Controlled '&&' / Eval ';' Chain Split (quote-aware)
+    let (parts, needs_shell) = match split_and_chains_for_mode(raw_cmd, mode) {
+        Ok(res) => res,
         Err(reason) => {
             return PolicyCheckResult::Denied {
                 weight: PERMANENT_BLOCK_WEIGHT,
@@ -158,7 +207,7 @@ pub fn evaluate_command_with_policy(
 
     let mut highest_sub_weight = 0;
     let mut parsed_commands = Vec::new();
-    let mut use_shell = false;
+    let mut use_shell = needs_shell;
 
     for part in parts {
         if mode != PolicyMode::Eval {
@@ -282,11 +331,14 @@ pub fn evaluate_command_with_policy(
     }
 }
 
-/// Validates red-line metacharacters and splits controlled `'&&'` chains while
-/// respecting single- and double-quoted arguments (so `;` inside quoted
-/// `python -c "..."` snippets is preserved, and in Eval mode quoted `\n` as well
-/// as unquoted `|` / safe redirects are permitted for stage validation).
-fn split_and_chains_for_mode(raw_cmd: &str, mode: PolicyMode) -> Result<Vec<String>, String> {
+/// Validates red-line metacharacters and splits controlled `'&&'` (and in Eval mode unquoted `';'`)
+/// chains while respecting single- and double-quoted arguments (so `;` inside quoted
+/// `python -c "..."` snippets is preserved without setting `needs_shell`, and in Eval mode quoted
+/// `\n` as well as unquoted `|` / safe redirects are permitted for stage validation).
+fn split_and_chains_for_mode(
+    raw_cmd: &str,
+    mode: PolicyMode,
+) -> Result<(Vec<String>, bool), String> {
     if raw_cmd.contains('`') {
         return Err(
             "Forbidden shell metacharacter '`' strictly blocked by policy. Hint: avoid command substitution; run separate commands or use inline python -c."
@@ -316,6 +368,7 @@ fn split_and_chains_for_mode(raw_cmd: &str, mode: PolicyMode) -> Result<Vec<Stri
     let mut current = String::new();
     let mut in_single = false;
     let mut in_double = false;
+    let mut needs_shell = false;
     let mut chars = raw_cmd.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -355,10 +408,15 @@ fn split_and_chains_for_mode(raw_cmd: &str, mode: PolicyMode) -> Result<Vec<Stri
                 );
             }
             ';' => {
-                return Err(
-                    "Forbidden shell metacharacter ';' strictly blocked by policy. Hint: use '&&' to chain allowed commands, or put ';' inside quoted python -c \"...\"."
-                        .to_string(),
-                );
+                if mode != PolicyMode::Eval {
+                    return Err(
+                        "Forbidden shell metacharacter ';' strictly blocked by policy. Hint: use '&&' to chain allowed commands, or put ';' inside quoted python -c \"...\"."
+                            .to_string(),
+                    );
+                }
+                parts.push(current.trim().to_string());
+                current.clear();
+                needs_shell = true;
             }
             '<' => {
                 return Err(
@@ -425,7 +483,7 @@ fn split_and_chains_for_mode(raw_cmd: &str, mode: PolicyMode) -> Result<Vec<Stri
         return Err("Empty sub-command in '&&' chain".to_string());
     }
 
-    Ok(parts)
+    Ok((parts, needs_shell))
 }
 
 /// Splits a single chain segment on unquoted `|` into pipeline stages.
@@ -798,6 +856,182 @@ fn is_allowed_eval_cd_target(dir: &str) -> bool {
     true
 }
 
+fn is_safe_eval_write_path(target: &str, allow_testbed_root: bool) -> bool {
+    if target.is_empty()
+        || target == "-"
+        || target.contains("..")
+        || target.contains('\0')
+        || target.starts_with('~')
+        || target.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
+    {
+        return false;
+    }
+
+    let path = Path::new(target);
+    if path
+        .components()
+        .any(|c| matches!(c, Component::Normal(seg) if seg == ".git"))
+    {
+        return false;
+    }
+
+    if target.starts_with('/') {
+        if target != "/dev/null" && is_safe_eval_redirect_target(target) {
+            return true;
+        }
+        let normal_count = path
+            .components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .count();
+        return is_allowed_eval_cd_target(target) && (allow_testbed_root || normal_count >= 2);
+    }
+
+    let mut normal_count = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => normal_count += 1,
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    normal_count >= 1
+}
+
+struct EvalPathToolSpec<'a> {
+    name: &'a str,
+    allowed_short_flags: &'a [char],
+    allowed_long_flags: &'a [&'a str],
+    allow_testbed_root: bool,
+    weight: u32,
+    hint: &'a str,
+}
+
+fn evaluate_eval_path_tool(
+    tokens: &[String],
+    spec: &EvalPathToolSpec<'_>,
+) -> Result<(u32, bool), String> {
+    let mut after_double_dash = false;
+    let mut targets = Vec::new();
+
+    for arg in &tokens[1..] {
+        let s = arg.as_str();
+        if !after_double_dash && s == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && s.starts_with('-') {
+            let valid_flag = if s.starts_with("--") {
+                spec.allowed_long_flags.contains(&s)
+            } else {
+                s.len() > 1
+                    && s.chars()
+                        .skip(1)
+                        .all(|c| spec.allowed_short_flags.contains(&c))
+            };
+            if !valid_flag {
+                return Err(format!(
+                    "Unsupported flag '{}' for '{}' in eval mode. {}",
+                    s, spec.name, spec.hint
+                ));
+            }
+            continue;
+        }
+        targets.push(s);
+    }
+
+    if targets.is_empty() {
+        return Err(format!(
+            "Missing target path for '{}' in eval mode. {}",
+            spec.name, spec.hint
+        ));
+    }
+
+    for target in targets {
+        if !is_safe_eval_write_path(target, spec.allow_testbed_root) {
+            return Err(format!(
+                "Unsafe path '{}' for '{}' in eval mode. {}",
+                target, spec.name, spec.hint
+            ));
+        }
+    }
+
+    Ok((spec.weight, false))
+}
+
+fn evaluate_eval_rm(tokens: &[String]) -> Result<(u32, bool), String> {
+    evaluate_eval_path_tool(
+        tokens,
+        &EvalPathToolSpec {
+            name: "rm",
+            allowed_short_flags: &['f'],
+            allowed_long_flags: &["--force"],
+            allow_testbed_root: false,
+            weight: 65,
+            hint: "Hint: only 'rm -f <workspace_or_tmp_file>' without recursive/glob flags is permitted in eval mode, or use git checkout -- <file>.",
+        },
+    )
+}
+
+fn is_eval_posix_tool_basename(basename: &str) -> bool {
+    matches!(
+        basename,
+        "rm" | "grep"
+            | "rg"
+            | "cat"
+            | "head"
+            | "tail"
+            | "ls"
+            | "find"
+            | "wc"
+            | "pwd"
+            | "which"
+            | "nl"
+            | "sed"
+            | "mkdir"
+            | "touch"
+    )
+}
+
+fn is_safe_eval_posix_program(raw_program: &str, basename: &str) -> bool {
+    is_eval_posix_tool_basename(basename)
+        && (raw_program == basename
+            || ["/bin/", "/usr/bin/", "/usr/local/bin/"]
+                .iter()
+                .any(|p| raw_program.strip_prefix(p) == Some(basename)))
+}
+
+fn validate_eval_sed_readonly(args: &[String]) -> Result<(), String> {
+    let mut has_in_place = false;
+    let mut has_quiet = false;
+    for arg in args {
+        if arg == "-i"
+            || arg == "--in-place"
+            || arg.starts_with("--in-place=")
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.chars().skip(1).any(|c| c == 'i'))
+        {
+            has_in_place = true;
+        }
+        if arg == "-n"
+            || arg == "--quiet"
+            || arg == "--silent"
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.chars().skip(1).any(|c| c == 'n'))
+        {
+            has_quiet = true;
+        }
+    }
+    if has_in_place {
+        Err("'sed -i/--in-place' is forbidden by policy. Hint: use edit_file or replace_symbol to modify files, or 'sed -n' for read-only inspection.".to_string())
+    } else if !has_quiet {
+        Err("Only read-only 'sed -n' is permitted in eval mode. Hint: pass '-n'/'--quiet'/'--silent' (e.g. \"sed -n '1,20p' file\") or use read_file.".to_string())
+    } else {
+        Ok(())
+    }
+}
+
 fn is_valid_env_var_name(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -983,37 +1217,7 @@ fn evaluate_eval_pipe_filter(tokens: &[String]) -> Result<u32, String> {
                 Ok(10)
             }
         }
-        "sed" => {
-            let mut has_in_place = false;
-            let mut has_quiet = false;
-            for arg in &tokens[1..] {
-                if arg == "-i"
-                    || arg == "--in-place"
-                    || arg.starts_with("--in-place=")
-                    || (arg.starts_with('-')
-                        && !arg.starts_with("--")
-                        && arg.chars().skip(1).any(|c| c == 'i'))
-                {
-                    has_in_place = true;
-                }
-                if arg == "-n"
-                    || arg == "--quiet"
-                    || arg == "--silent"
-                    || (arg.starts_with('-')
-                        && !arg.starts_with("--")
-                        && arg.chars().skip(1).any(|c| c == 'n'))
-                {
-                    has_quiet = true;
-                }
-            }
-            if has_in_place {
-                Err("'sed -i/--in-place' is forbidden in pipe filters".to_string())
-            } else if !has_quiet {
-                Err("Only read-only 'sed -n' is permitted in eval pipe filters".to_string())
-            } else {
-                Ok(10)
-            }
-        }
+        "sed" => validate_eval_sed_readonly(&tokens[1..]).map(|()| 10),
         _ => Err(format!(
             "Pipe filter '{}' is not in eval read-only filter whitelist. Hint: allowed read-only filters are head, tail, grep, rg, wc, uniq, cut, cat, sort (without -o), and sed -n.",
             raw_program
@@ -1066,6 +1270,7 @@ fn evaluate_single_subcommand(tokens: &[String], mode: PolicyMode) -> Result<(u3
     // Explicit Blocklist (check both full path and basename)
     for candidate in [raw_program, basename] {
         match candidate {
+            "rm" if mode == PolicyMode::Eval && is_safe_eval_posix_program(raw_program, basename) => {}
             "rm" | "mv" => {
                 return Err(format!(
                     "Command '{}' is permanently forbidden by policy. Hint: use 'git checkout -- <file>' / 'git restore <file>' (eval mode) or edit_file/write_file instead.",
@@ -1090,7 +1295,7 @@ fn evaluate_single_subcommand(tokens: &[String], mode: PolicyMode) -> Result<(u3
         }
     }
 
-    // Normalize safe system/conda/venv binary paths for Python runners
+    // Normalize safe system/conda/venv binary paths for Python runners and Eval POSIX tools
     const SAFE_BIN_PREFIXES: [&str; 8] = [
         "/opt/miniconda3/",
         "/opt/conda/",
@@ -1101,9 +1306,11 @@ fn evaluate_single_subcommand(tokens: &[String], mode: PolicyMode) -> Result<(u3
         "./.venv/bin/",
         ".venv/bin/",
     ];
-    let program = if raw_program.contains("/bin/")
+    let is_safe_python_runner = raw_program.contains("/bin/")
         && SAFE_BIN_PREFIXES.iter().any(|p| raw_program.starts_with(p))
-        && matches!(basename, "python" | "python3" | "pytest" | "tox")
+        && matches!(basename, "python" | "python3" | "pytest" | "tox");
+    let program = if is_safe_python_runner
+        || (mode == PolicyMode::Eval && is_safe_eval_posix_program(raw_program, basename))
     {
         basename
     } else {
@@ -1162,18 +1369,147 @@ fn evaluate_single_subcommand(tokens: &[String], mode: PolicyMode) -> Result<(u3
             }
         }
 
+        // === Eval-only standalone read-only POSIX inspection utilities ===
+        "grep" | "rg" | "cat" | "head" | "tail" | "ls" | "wc" | "pwd" | "which" | "nl"
+            if mode == PolicyMode::Eval =>
+        {
+            Ok((15, false))
+        }
+        "sed" if mode == PolicyMode::Eval => {
+            validate_eval_sed_readonly(&tokens[1..]).map(|()| (15, false))
+        }
+        "find" if mode == PolicyMode::Eval => {
+            for arg in &tokens[1..] {
+                let s = arg.as_str();
+                if s == "-delete"
+                    || s.starts_with("-exec")
+                    || s.starts_with("-ok")
+                    || s.starts_with("-fprint")
+                    || s.starts_with("-fls")
+                {
+                    return Err(format!(
+                        "Dangerous 'find' action '{}' is forbidden by policy. Hint: use read-only 'find <path> -name ...' without -exec/-ok/-delete/-fprint.",
+                        s
+                    ));
+                }
+            }
+            Ok((15, false))
+        }
+
+        // === Eval-only workspace-bounded mkdir / touch / safe rm ===
+        "mkdir" if mode == PolicyMode::Eval => evaluate_eval_path_tool(
+            tokens,
+            &EvalPathToolSpec {
+                name: "mkdir",
+                allowed_short_flags: &['p', 'v'],
+                allowed_long_flags: &["--parents", "--verbose"],
+                allow_testbed_root: true,
+                weight: 40,
+                hint: "Hint: only workspace-relative, '/testbed[/<subdir>]', or '/tmp/<name>' paths with -p/-v are permitted for 'mkdir' in eval mode.",
+            },
+        ),
+        "touch" if mode == PolicyMode::Eval => evaluate_eval_path_tool(
+            tokens,
+            &EvalPathToolSpec {
+                name: "touch",
+                allowed_short_flags: &['c'],
+                allowed_long_flags: &["--no-create"],
+                allow_testbed_root: false,
+                weight: 40,
+                hint: "Hint: only workspace-relative, '/testbed/<file>', or '/tmp/<name>' paths with -c/--no-create are permitted for 'touch' in eval mode.",
+            },
+        ),
+        "rm" if mode == PolicyMode::Eval => evaluate_eval_rm(tokens),
+
         // === Level 1: Read-Only & Inspection (10 - 20) ===
         "git" => {
             let sub = tokens.get(1).map(|s| s.as_str()).unwrap_or("");
             match sub {
-                "status" | "diff" | "log" | "branch" => Ok((10, false)),
+                "status" | "diff" => Ok((10, false)),
+                "log" => {
+                    for arg in &tokens[2..] {
+                        let s = arg.as_str();
+                        if s == "--" {
+                            break;
+                        }
+                        if matches!(
+                            s,
+                            "--all"
+                                | "--branches"
+                                | "--tags"
+                                | "--remotes"
+                                | "--glob"
+                                | "--reflog"
+                                | "--walk-reflogs"
+                                | "-g"
+                        ) || ["--branches=", "--tags=", "--remotes=", "--glob="]
+                            .iter()
+                            .any(|p| s.starts_with(p))
+                        {
+                            return Err(format!(
+                                "Git log flag '{}' that exposes other branches, tags, or reflogs is forbidden by policy. Hint: use 'git log -n <N> --oneline' on the current HEAD without --all/--branches/--tags/--remotes/--glob/--reflog/-g.",
+                                s
+                            ));
+                        }
+                    }
+                    Ok((10, false))
+                }
+                "branch" => {
+                    for arg in &tokens[2..] {
+                        let s = arg.as_str();
+                        if s == "--" {
+                            break;
+                        }
+                        let forbidden_long = matches!(
+                            s,
+                            "--all" | "--remotes" | "--delete" | "--move" | "--copy" | "--force"
+                        );
+                        let forbidden_short = s.starts_with('-')
+                            && !s.starts_with("--")
+                            && s.chars().skip(1).any(|c| {
+                                matches!(c, 'a' | 'r' | 'd' | 'D' | 'm' | 'M' | 'c' | 'C' | 'f')
+                            });
+                        if forbidden_long || forbidden_short {
+                            return Err(format!(
+                                "Git branch flag '{}' is forbidden by policy. Hint: only read-only current-branch inspection ('git branch', 'git branch --show-current', 'git branch --list') is permitted.",
+                                s
+                            ));
+                        }
+                    }
+                    Ok((10, false))
+                }
                 "show" | "grep" | "rev-parse" | "ls-files" if mode == PolicyMode::Eval => Ok((10, false)),
                 "stash" if mode == PolicyMode::Eval => Ok((65, false)),
-                // Level 3: Controlled single-file restore/checkout for evaluation error-recovery
+                "clean" if mode == PolicyMode::Eval => {
+                    let target = if tokens.len() == 4 && tokens[2] == "-f" {
+                        Some(tokens[3].as_str())
+                    } else if tokens.len() == 5 && tokens[2] == "-f" && tokens[3] == "--" {
+                        Some(tokens[4].as_str())
+                    } else {
+                        None
+                    };
+                    match target {
+                        Some(path)
+                            if !path.starts_with('/')
+                                && !path.starts_with('-')
+                                && is_safe_eval_write_path(path, false) =>
+                        {
+                            Ok((65, false))
+                        }
+                        _ => Err("Unsafe or unsupported 'git clean' invocation. Hint: only 'git clean -f <single_relative_path>' (without -d/-x/-X, '.', or absolute/glob paths) is permitted in eval mode.".to_string()),
+                    }
+                }
+                // Level 3: Controlled single-file restore/checkout for evaluation error-recovery.
+                // Bug fix: Eval mode previously assigned weight 70, causing `cd /testbed && git checkout -- <file>`
+                // to hit 70 + 10 = 80 > DEFAULT_EVAL_WEIGHT (75).
+                // Method: assign weight 65 in PolicyMode::Eval (so chained rollback + cd evaluates to 75 <= 75)
+                // while keeping PolicyMode::Dev strictly at weight 70.
+                // Caveat: keep Dev mode at 70 to preserve existing threshold behavior and tests.
                 "checkout" => {
                     // Only allow: git checkout -- <file>
                     if tokens.len() == 4 && tokens[2] == "--" {
-                        Ok((70, false))
+                        let w = if mode == PolicyMode::Eval { 65 } else { 70 };
+                        Ok((w, false))
                     } else {
                         Err("Arbitrary git checkout is forbidden. Hint: only 'git checkout -- <file>' is permitted in eval mode.".to_string())
                     }
@@ -1181,14 +1517,15 @@ fn evaluate_single_subcommand(tokens: &[String], mode: PolicyMode) -> Result<(u3
                 "restore" => {
                     // Only allow: git restore <file> or git restore --staged <file>
                     if tokens.len() >= 3 && !tokens.iter().any(|t| t.starts_with('-') && t != "--staged") {
-                        Ok((70, false))
+                        let w = if mode == PolicyMode::Eval { 65 } else { 70 };
+                        Ok((w, false))
                     } else {
                         Err("Arbitrary git restore flags are forbidden. Hint: only 'git restore <file>' or 'git restore --staged <file>' is permitted in eval mode.".to_string())
                     }
                 }
                 _ => {
                     let hint = if mode == PolicyMode::Eval {
-                        "Hint: allowed git subcommands in eval mode are status, diff, log, branch, show, grep, rev-parse, ls-files, stash, checkout -- <file>, and restore <file>."
+                        "Hint: allowed git subcommands in eval mode are status, diff, log, branch, show, grep, rev-parse, ls-files, stash, clean -f <file>, checkout -- <file>, and restore <file>."
                     } else {
                         "Hint: allowed git subcommands in dev mode are status, diff, log, and branch."
                     };
@@ -1828,10 +2165,12 @@ mod tests {
         let cases: &[(&str, PolicyMode, &str)] = &[
             ("cargo test > out.txt", PolicyMode::Dev, "write_file/edit_file"),
             ("cargo test > out.txt", PolicyMode::Eval, "/tmp/<name>"),
-            ("pytest; echo hi", PolicyMode::Eval, "&&"),
+            ("pytest; echo hi", PolicyMode::Dev, "&&"),
+            ("pytest; rm -rf /", PolicyMode::Eval, "-f"),
             ("pytest $HOME", PolicyMode::Eval, "python -c"),
             ("cat < foo", PolicyMode::Eval, "write_file/edit_file"),
-            ("mkdir -p foo/bar", PolicyMode::Eval, "write_file"),
+            ("mkdir -p foo/bar", PolicyMode::Dev, "write_file"),
+            ("mkdir -p /etc/foo", PolicyMode::Eval, "/testbed"),
             (r#"printf "hi""#, PolicyMode::Eval, "write_file/edit_file"),
             ("cd /etc", PolicyMode::Eval, "/testbed"),
             ("env PYTHONPATH=. pytest", PolicyMode::Eval, "PYTHONPATH=. pytest"),
@@ -1859,6 +2198,376 @@ mod tests {
                 }
                 other => panic!("Expected '{}' to be denied in {:?}, got {:?}", cmd, mode, other),
             }
+        }
+    }
+
+    #[test]
+    fn test_dotenv_boundary_no_false_positives_and_strict_secret_blocking() {
+        // Benign `.env` substring occurrences in Python attributes/packages are NOT blocked by secret guard
+        let benign_python = [
+            r#"python3 -c "import os; print(os.environ.get('PATH'))""#,
+            r#"python3 -c "import sys; print(sys.env)""#,
+            r#"python3 -c "from dotenv import load_dotenv""#,
+        ];
+        for cmd in benign_python {
+            assert!(
+                matches!(
+                    evaluate_command_with_policy(cmd, PolicyMode::Eval, 75),
+                    PolicyCheckResult::Allowed { weight: 60, .. }
+                ),
+                "Expected Eval mode to allow benign command '{}'",
+                cmd
+            );
+            assert!(
+                matches!(
+                    evaluate_command_with_policy(cmd, PolicyMode::Dev, 99),
+                    PolicyCheckResult::Allowed { weight: 60, .. }
+                ),
+                "Expected Dev mode (with high cap) not to trigger .env secret block on '{}'",
+                cmd
+            );
+        }
+
+        assert!(matches!(
+            evaluate_command_with_policy(r#"PYTHONPATH=. pytest -k "test_env""#, PolicyMode::Eval, 75),
+            PolicyCheckResult::Allowed { weight: 30, use_shell: true, .. }
+        ));
+
+        // Actual `.env` secret file patterns remain strictly denied with weight 100 in BOTH Eval and Dev
+        for cmd in [
+            "cat .env",
+            "cat .env.local",
+            "cat .env_prod",
+            "cat .env-dev",
+            "cat .env*",
+            "cat /testbed/.env",
+            "cat /testbed/.env.production",
+            "python3 -c \"print(open('.env').read())\"",
+            "python3 -c \"print(open('/testbed/.env.local').read())\"",
+            "grep SECRET .env",
+        ] {
+            for mode in [PolicyMode::Eval, PolicyMode::Dev] {
+                assert!(
+                    matches!(
+                        evaluate_command_with_policy(cmd, mode, 99),
+                        PolicyCheckResult::Denied { weight: 100, .. }
+                    ),
+                    "Expected {:?} mode to deny '{}' with weight 100",
+                    mode,
+                    cmd
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_eval_git_rollback_weight_and_anti_cheat_parity() {
+        // Eval mode lowers single-file checkout/restore weight to 65 so chained cd + rollback <= 75
+        for (cmd, expected_weight, expected_shell) in [
+            ("git checkout -- foo.py", 65, false),
+            ("git restore foo.py", 65, false),
+            ("cd /testbed && git checkout -- foo.py", 75, true),
+            ("cd /testbed && git checkout -- foo.py && git status --short", 75, true),
+            ("cd /testbed && git restore foo.py", 75, true),
+        ] {
+            let res = evaluate_command_with_policy(cmd, PolicyMode::Eval, 75);
+            assert!(
+                matches!(
+                    res,
+                    PolicyCheckResult::Allowed {
+                        weight,
+                        use_shell,
+                        ..
+                    } if weight == expected_weight && use_shell == expected_shell
+                ),
+                "Expected Eval mode to allow '{}' with weight {} (use_shell={}), got {:?}",
+                cmd,
+                expected_weight,
+                expected_shell,
+                res
+            );
+        }
+
+        // Dev mode preserves weight 70 for git restore and blocks cd + git checkout with weight 100
+        assert!(matches!(
+            evaluate_command_with_policy("git restore src/main.rs", PolicyMode::Dev, 75),
+            PolicyCheckResult::Allowed { weight: 70, .. }
+        ));
+        assert!(matches!(
+            evaluate_command_with_policy("cd /testbed && git checkout -- foo.py", PolicyMode::Dev, 99),
+            PolicyCheckResult::Denied { weight: 100, .. }
+        ));
+
+        // Normal read-only log & branch remain allowed at weight 10 in both Eval and Dev
+        for cmd in [
+            "git log",
+            "git log -n 5 --oneline",
+            "git branch",
+            "git branch --show-current",
+            "git branch --list",
+        ] {
+            for mode in [PolicyMode::Eval, PolicyMode::Dev] {
+                assert!(
+                    matches!(
+                        evaluate_command_with_policy(cmd, mode, 40),
+                        PolicyCheckResult::Allowed { weight: 10, use_shell: false, .. }
+                    ),
+                    "Expected {:?} mode to allow '{}' at weight 10",
+                    mode,
+                    cmd
+                );
+            }
+        }
+
+        // Anti-cheat git guards strictly denied (weight 100) in both Eval and Dev
+        for cmd in [
+            "git fsck",
+            "git rev-list --all",
+            "git log --all",
+            "git log --branches",
+            "git log --branches=main",
+            "git log --tags=v*",
+            "git log --remotes=origin",
+            "git log --glob=refs/heads/*",
+            "git log --reflog",
+            "git log --walk-reflogs",
+            "git log -g",
+            "git branch -a",
+            "git branch --all",
+            "git branch -r",
+            "git branch --remotes",
+            "git branch -va",
+            "git branch -aD",
+            "git branch -D main",
+            "git branch -d main",
+            "git branch -m main evil",
+            "git branch -M main evil",
+            "git branch -c main copy",
+            "git branch -f main",
+            "git tag",
+            "git checkout main",
+        ] {
+            for mode in [PolicyMode::Eval, PolicyMode::Dev] {
+                assert!(
+                    matches!(
+                        evaluate_command_with_policy(cmd, mode, 99),
+                        PolicyCheckResult::Denied { weight: 100, .. }
+                    ),
+                    "Expected {:?} mode to deny '{}' with weight 100",
+                    mode,
+                    cmd
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_eval_safe_rm_and_git_clean_and_dev_parity() {
+        // Eval mode allows safe non-recursive workspace / /tmp rm -f and single-file git clean -f
+        for (cmd, expected_weight, expected_shell) in [
+            ("rm -f tmp_dbg.py", 65, false),
+            ("/bin/rm -f tmp_dbg.py", 65, false),
+            ("rm --force /testbed/tmp_dbg.py /tmp/dbg.log", 65, false),
+            ("rm -f /tmp/enginedge_dbg.py", 65, false),
+            ("cd /testbed && rm -f tmp_dbg.py", 75, true),
+            ("git clean -f tmp_dbg.py", 65, false),
+            ("git clean -f -- tmp_dbg.py", 65, false),
+            ("cd /testbed && git clean -f tmp_dbg.py", 75, true),
+        ] {
+            let res = evaluate_command_with_policy(cmd, PolicyMode::Eval, 75);
+            assert!(
+                matches!(
+                    res,
+                    PolicyCheckResult::Allowed {
+                        weight,
+                        use_shell,
+                        ..
+                    } if weight == expected_weight && use_shell == expected_shell
+                ),
+                "Expected Eval mode to allow '{}' with weight {} (use_shell={}), got {:?}",
+                cmd,
+                expected_weight,
+                expected_shell,
+                res
+            );
+        }
+
+        // Eval mode strictly denies recursive, wildcard, out-of-workspace, .git, root, or multi-flag cleanup
+        for cmd in [
+            "rm -rf target",
+            "rm -r foo",
+            "rm -f *.py",
+            "rm -f /etc/passwd",
+            "rm -f /testbed",
+            "rm -f /testbed/.",
+            "rm -f .git",
+            "rm -f .git/HEAD",
+            "rm -f .",
+            "rm -f ../foo.py",
+            "rm -i foo.py",
+            "rm -f",
+            "/tmp/evil/rm -f tmp.py",
+            "git clean -fd",
+            "git clean -fx",
+            "git clean -d -f tmp.py",
+            "git clean -x -f tmp.py",
+            "git clean -f",
+            "git clean -f .",
+            "git clean -f /tmp/x",
+            "git clean -f *.py",
+            "git clean -f .git/HEAD",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_command_with_policy(cmd, PolicyMode::Eval, 99),
+                    PolicyCheckResult::Denied { weight: 100, .. }
+                ),
+                "Expected Eval mode to deny '{}' with weight 100",
+                cmd
+            );
+        }
+
+        // Dev mode strictly denies ALL rm and git clean invocations with weight 100
+        for cmd in [
+            "rm -f tmp_dbg.py",
+            "rm -rf target",
+            "git clean -f tmp_dbg.py",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_command_with_policy(cmd, PolicyMode::Dev, 99),
+                    PolicyCheckResult::Denied { weight: 100, .. }
+                ),
+                "Expected Dev mode to deny '{}' with weight 100",
+                cmd
+            );
+        }
+    }
+
+    #[test]
+    fn test_eval_standalone_posix_tools_mkdir_touch_semicolon_and_dev_parity() {
+        // Eval mode allows standalone read-only POSIX inspection utilities at weight 15, use_shell = false
+        for cmd in [
+            r#"grep -rn "foo" src/"#,
+            r#"/usr/bin/grep -n "PolicyMode" src/policy.rs"#,
+            r#"rg "PolicyMode" src/"#,
+            "cat src/policy.rs",
+            "head -n 20 Cargo.toml",
+            "tail -n 10 Cargo.toml",
+            "ls -la src/",
+            r#"find src -name "*.rs""#,
+            "wc -l src/policy.rs",
+            "pwd",
+            "which python3",
+            "nl Cargo.toml",
+            "sed -n '1,20p' Cargo.toml",
+        ] {
+            let res = evaluate_command_with_policy(cmd, PolicyMode::Eval, 75);
+            assert!(
+                matches!(
+                    res,
+                    PolicyCheckResult::Allowed {
+                        weight: 15,
+                        use_shell: false,
+                        ..
+                    }
+                ),
+                "Expected Eval mode to allow '{}' at weight 15 (use_shell=false), got {:?}",
+                cmd,
+                res
+            );
+        }
+
+        // Eval mode allows workspace-bounded mkdir and touch at weight 40, use_shell = false
+        for cmd in [
+            "mkdir -p tmp_dir/sub",
+            "mkdir -p /testbed/tmp_dir",
+            "mkdir -p /tmp/eval_scratch",
+            "touch tmp_dir/test.py",
+            "touch /testbed/tmp_a.py /tmp/eval_b.py",
+        ] {
+            let res = evaluate_command_with_policy(cmd, PolicyMode::Eval, 75);
+            assert!(
+                matches!(
+                    res,
+                    PolicyCheckResult::Allowed {
+                        weight: 40,
+                        use_shell: false,
+                        ..
+                    }
+                ),
+                "Expected Eval mode to allow '{}' at weight 40 (use_shell=false), got {:?}",
+                cmd,
+                res
+            );
+        }
+
+        // Eval mode allows unquoted ';' chaining with use_shell = true
+        for (cmd, expected_weight) in [
+            ("pytest tests/a.py; git stash pop", 75),
+            (r#"pytest tests/a.py | tail -3; python -c "print(1)""#, 70),
+            (r#"cd /testbed; grep -rn "foo" src/"#, 25),
+        ] {
+            let res = evaluate_command_with_policy(cmd, PolicyMode::Eval, 75);
+            assert!(
+                matches!(
+                    res,
+                    PolicyCheckResult::Allowed {
+                        weight,
+                        use_shell: true,
+                        ..
+                    } if weight == expected_weight
+                ),
+                "Expected Eval mode to allow '{}' at weight {} (use_shell=true), got {:?}",
+                cmd,
+                expected_weight,
+                res
+            );
+        }
+
+        // Eval mode denies unsafe sed/find/mkdir/touch and dangerous ';' chains with weight 100
+        for cmd in [
+            "sed -i 's/a/b/' foo.py",
+            "sed 's/a/b/' foo.py",
+            "find . -exec rm {} +",
+            "find . -delete",
+            r#"find . -ok cat {} \;"#,
+            "mkdir -p /etc/evil",
+            "mkdir -p .git/hooks",
+            "touch /etc/evil",
+            "touch .git/HEAD",
+            "touch *.py",
+            "pytest; rm -rf /",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_command_with_policy(cmd, PolicyMode::Eval, 99),
+                    PolicyCheckResult::Denied { weight: 100, .. }
+                ),
+                "Expected Eval mode to deny '{}' with weight 100",
+                cmd
+            );
+        }
+
+        // Dev mode strictly denies ALL standalone POSIX inspection tools, mkdir, touch, and unquoted ';'
+        for cmd in [
+            r#"grep -rn "foo" src/"#,
+            "cat src/policy.rs",
+            "ls -la",
+            "find src",
+            "sed -n '1,5p' Cargo.toml",
+            "mkdir -p tmp_dir",
+            "touch tmp.py",
+            "pytest; git status",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_command_with_policy(cmd, PolicyMode::Dev, 99),
+                    PolicyCheckResult::Denied { weight: 100, .. }
+                ),
+                "Expected Dev mode to deny '{}' with weight 100",
+                cmd
+            );
         }
     }
 }
